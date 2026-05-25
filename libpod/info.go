@@ -1,177 +1,278 @@
+//go:build !remote && (linux || freebsd)
+
 package libpod
 
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
-	"io/ioutil"
+	"math"
 	"os"
-	"os/exec"
 	"runtime"
-	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/containers/buildah"
-	"github.com/containers/libpod/pkg/cgroups"
-	"github.com/containers/libpod/pkg/rootless"
-	"github.com/containers/storage"
-	"github.com/containers/storage/pkg/system"
-	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	"go.podman.io/buildah"
+	"go.podman.io/buildah/pkg/parse"
+	"go.podman.io/buildah/pkg/util"
+	"go.podman.io/common/pkg/version"
+	"go.podman.io/image/v5/pkg/sysregistriesv2"
+	"go.podman.io/podman/v6/libpod/define"
+	"go.podman.io/podman/v6/libpod/linkmode"
+	"go.podman.io/storage/pkg/system"
 )
 
-// top-level "host" info
-func (r *Runtime) hostInfo() (map[string]interface{}, error) {
-	// lets say OS, arch, number of cpus, amount of memory, maybe os distribution/version, hostname, kernel version, uptime
-	info := map[string]interface{}{}
-	info["os"] = runtime.GOOS
-	info["arch"] = runtime.GOARCH
-	info["cpus"] = runtime.NumCPU()
-	info["rootless"] = rootless.IsRootless()
-	unified, err := cgroups.IsCgroup2UnifiedMode()
+// Info returns the store and host information
+func (r *Runtime) info() (*define.Info, error) {
+	info := define.Info{}
+	versionInfo, err := define.GetVersion()
 	if err != nil {
-		return nil, errors.Wrapf(err, "error reading cgroups mode")
+		return nil, fmt.Errorf("getting version info: %w", err)
 	}
-	cgroupVersion := "v1"
-	if unified {
-		cgroupVersion = "v2"
+	info.Version = versionInfo
+	// get host information
+	hostInfo, err := r.hostInfo()
+	if err != nil {
+		return nil, fmt.Errorf("getting host info: %w", err)
 	}
-	info["CgroupVersion"] = cgroupVersion
+	info.Host = hostInfo
+
+	// get store information
+	storeInfo, err := r.storeInfo()
+	if err != nil {
+		return nil, fmt.Errorf("getting store info: %w", err)
+	}
+	info.Store = storeInfo
+	registries := make(map[string]any)
+
+	sys := r.SystemContext()
+	data, err := sysregistriesv2.GetRegistries(sys)
+	if err != nil {
+		return nil, fmt.Errorf("getting registries: %w", err)
+	}
+	for _, reg := range data {
+		registries[reg.Prefix] = reg
+	}
+	regs, err := sysregistriesv2.UnqualifiedSearchRegistries(sys)
+	if err != nil {
+		return nil, fmt.Errorf("getting registries: %w", err)
+	}
+	if len(regs) > 0 {
+		registries["search"] = regs
+	}
+	volumePlugins := make([]string, 0, len(r.config.Engine.VolumePlugins)+1)
+	// the local driver always exists
+	volumePlugins = append(volumePlugins, "local")
+	for plugin := range r.config.Engine.VolumePlugins {
+		volumePlugins = append(volumePlugins, plugin)
+	}
+	info.Plugins.Volume = volumePlugins
+	info.Plugins.Network = r.network.Drivers()
+	info.Plugins.Log = logDrivers
+
+	info.Registries = registries
+	return &info, nil
+}
+
+// top-level "host" info
+func (r *Runtime) hostInfo() (*define.HostInfo, error) {
+	// let's say OS, arch, number of cpus, amount of memory, maybe os distribution/version, hostname, kernel version, uptime
 	mi, err := system.ReadMemInfo()
 	if err != nil {
-		return nil, errors.Wrapf(err, "error reading memory info")
+		return nil, fmt.Errorf("reading memory info: %w", err)
 	}
-	// TODO this might be a place for github.com/dustin/go-humanize
-	info["MemTotal"] = mi.MemTotal
-	info["MemFree"] = mi.MemFree
-	info["SwapTotal"] = mi.SwapTotal
-	info["SwapFree"] = mi.SwapFree
+
 	hostDistributionInfo := r.GetHostDistributionInfo()
-	if rootless.IsRootless() {
-		if path, err := exec.LookPath("slirp4netns"); err == nil {
-			logrus.Warnf("Failed to retrieve program version for %s: %v", path, err)
-			version, err := programVersion(path)
-			if err != nil {
-				logrus.Warnf("Failed to retrieve program version for %s: %v", path, err)
-			}
-			program := map[string]interface{}{}
-			program["Executable"] = path
-			program["Version"] = version
-			program["Package"] = packageVersion(path)
-			info["slirp4netns"] = program
-		}
-		uidmappings, err := rootless.ReadMappingsProc("/proc/self/uid_map")
-		if err != nil {
-			return nil, errors.Wrapf(err, "error reading uid mappings")
-		}
-		gidmappings, err := rootless.ReadMappingsProc("/proc/self/gid_map")
-		if err != nil {
-			return nil, errors.Wrapf(err, "error reading gid mappings")
-		}
-		idmappings := make(map[string]interface{})
-		idmappings["uidmap"] = uidmappings
-		idmappings["gidmap"] = gidmappings
-		info["IDMappings"] = idmappings
-	}
-	info["Distribution"] = map[string]interface{}{
-		"distribution": hostDistributionInfo["Distribution"],
-		"version":      hostDistributionInfo["Version"],
-	}
-	info["BuildahVersion"] = buildah.Version
-	kv, err := readKernelVersion()
-	if err != nil {
-		return nil, errors.Wrapf(err, "error reading kernel version")
-	}
-	info["kernel"] = kv
 
-	runtimeInfo, err := r.defaultOCIRuntime.RuntimeInfo()
+	kv, err := util.ReadKernelVersion()
 	if err != nil {
-		logrus.Errorf("Error getting info on OCI runtime %s: %v", r.defaultOCIRuntime.Name(), err)
-	} else {
-		for k, v := range runtimeInfo {
-			info[k] = v
-		}
-	}
-
-	up, err := readUptime()
-	if err != nil {
-		return nil, errors.Wrapf(err, "error reading up time")
-	}
-	// Convert uptime in seconds to a human-readable format
-	upSeconds := up + "s"
-	upDuration, err := time.ParseDuration(upSeconds)
-	if err != nil {
-		return nil, errors.Wrapf(err, "error parsing system uptime")
-	}
-
-	hoursFound := false
-	var timeBuffer bytes.Buffer
-	var hoursBuffer bytes.Buffer
-	for _, elem := range upDuration.String() {
-		timeBuffer.WriteRune(elem)
-		if elem == 'h' || elem == 'm' {
-			timeBuffer.WriteRune(' ')
-			if elem == 'h' {
-				hoursFound = true
-			}
-		}
-		if !hoursFound {
-			hoursBuffer.WriteRune(elem)
-		}
-	}
-
-	info["uptime"] = timeBuffer.String()
-	if hoursFound {
-		hours, err := strconv.ParseFloat(hoursBuffer.String(), 64)
-		if err == nil {
-			days := hours / 24
-			info["uptime"] = fmt.Sprintf("%s (Approximately %.2f days)", info["uptime"], days)
-		}
+		return nil, fmt.Errorf("reading kernel version: %w", err)
 	}
 
 	host, err := os.Hostname()
 	if err != nil {
-		return nil, errors.Wrapf(err, "error getting hostname")
+		return nil, fmt.Errorf("getting hostname: %w", err)
 	}
-	info["hostname"] = host
-	info["eventlogger"] = r.eventer.String()
 
-	return info, nil
-}
-
-// top-level "store" info
-func (r *Runtime) storeInfo() (map[string]interface{}, error) {
-	// lets say storage driver in use, number of images, number of containers
-	info := map[string]interface{}{}
-	info["GraphRoot"] = r.store.GraphRoot()
-	info["RunRoot"] = r.store.RunRoot()
-	info["GraphDriverName"] = r.store.GraphDriverName()
-	graphOptions := map[string]interface{}{}
-	for _, o := range r.store.GraphOptions() {
-		split := strings.SplitN(o, "=", 2)
-		if strings.HasSuffix(split[0], "mount_program") {
-			version, err := programVersion(split[1])
-			if err != nil {
-				logrus.Warnf("Failed to retrieve program version for %s: %v", split[1], err)
-			}
-			program := map[string]interface{}{}
-			program["Executable"] = split[1]
-			program["Version"] = version
-			program["Package"] = packageVersion(split[1])
-			graphOptions[split[0]] = program
-		} else {
-			graphOptions[split[0]] = split[1]
-		}
-	}
-	info["GraphOptions"] = graphOptions
-	info["VolumePath"] = r.config.VolumePath
-
-	configFile, err := storage.DefaultConfigFile(rootless.IsRootless())
+	cpuUtil, err := getCPUUtilization()
 	if err != nil {
 		return nil, err
 	}
-	info["ConfigFile"] = configFile
+
+	locksFree, err := r.lockManager.AvailableLocks()
+	if err != nil {
+		return nil, fmt.Errorf("getting free locks: %w", err)
+	}
+
+	info := define.HostInfo{
+		Arch:                  runtime.GOARCH,
+		BuildahVersion:        buildah.Version,
+		DatabaseBackend:       r.state.Name(),
+		Linkmode:              linkmode.Linkmode(),
+		CPUs:                  runtime.NumCPU(),
+		CPUUtilization:        cpuUtil,
+		Distribution:          hostDistributionInfo,
+		LogDriver:             r.config.Containers.LogDriver,
+		EventLogger:           r.eventer.String(),
+		FreeLocks:             locksFree,
+		Hostname:              host,
+		Kernel:                kv,
+		MemFree:               mi.MemFree,
+		MemTotal:              mi.MemTotal,
+		NetworkBackend:        r.config.Network.NetworkBackend,
+		NetworkBackendInfo:    r.network.NetworkInfo(),
+		OS:                    runtime.GOOS,
+		RootlessNetworkCmd:    r.config.Network.DefaultRootlessNetworkCmd,
+		RootlessPortForwarder: r.config.Network.RootlessPortForwarder,
+		SwapFree:              mi.SwapFree,
+		SwapTotal:             mi.SwapTotal,
+	}
+	platform := parse.DefaultPlatform()
+	pArr := strings.Split(platform, "/")
+	if len(pArr) == 3 {
+		info.Variant = pArr[2]
+	}
+	if err := r.setPlatformHostInfo(&info); err != nil {
+		return nil, err
+	}
+
+	conmonInfo, ociruntimeInfo, err := r.defaultOCIRuntime.RuntimeInfo()
+	if err != nil {
+		logrus.Errorf("Getting info on OCI runtime %s: %v", r.defaultOCIRuntime.Name(), err)
+	} else {
+		info.Conmon = conmonInfo
+		info.OCIRuntime = ociruntimeInfo
+	}
+
+	duration, err := util.ReadUptime()
+	if err != nil {
+		return nil, fmt.Errorf("reading up time: %w", err)
+	}
+
+	uptime := struct {
+		hours   float64
+		minutes float64
+		seconds float64
+	}{
+		hours:   duration.Truncate(time.Hour).Hours(),
+		minutes: duration.Truncate(time.Minute).Minutes(),
+		seconds: duration.Truncate(time.Second).Seconds(),
+	}
+
+	// Could not find a humanize-formatter for time.Duration
+	var buffer bytes.Buffer
+	fmt.Fprintf(&buffer, "%.0fh %.0fm %.2fs",
+		uptime.hours,
+		math.Mod(uptime.minutes, 60),
+		math.Mod(uptime.seconds, 60),
+	)
+	if int64(uptime.hours) > 0 {
+		fmt.Fprintf(&buffer, " (Approximately %.2f days)", uptime.hours/24)
+	}
+	info.Uptime = buffer.String()
+
+	return &info, nil
+}
+
+func (r *Runtime) getContainerStoreInfo() (define.ContainerStore, error) {
+	var paused, running, stopped int
+	cs := define.ContainerStore{}
+	cons, err := r.GetAllContainers()
+	if err != nil {
+		return cs, err
+	}
+	cs.Number = len(cons)
+	for _, con := range cons {
+		state, err := con.State()
+		if err != nil {
+			if errors.Is(err, define.ErrNoSuchCtr) {
+				// container was probably removed
+				cs.Number--
+				continue
+			}
+			return cs, err
+		}
+		switch state {
+		case define.ContainerStateRunning:
+			running++
+		case define.ContainerStatePaused:
+			paused++
+		default:
+			stopped++
+		}
+	}
+	cs.Paused = paused
+	cs.Stopped = stopped
+	cs.Running = running
+	return cs, nil
+}
+
+// top-level "store" info
+func (r *Runtime) storeInfo() (*define.StoreInfo, error) {
+	// let's say storage driver in use, number of images, number of containers
+	images, err := r.store.Images()
+	if err != nil {
+		return nil, fmt.Errorf("getting number of images: %w", err)
+	}
+	conInfo, err := r.getContainerStoreInfo()
+	if err != nil {
+		return nil, err
+	}
+	imageInfo := define.ImageStore{Number: len(images)}
+
+	var grStats syscall.Statfs_t
+	if err := syscall.Statfs(r.store.GraphRoot(), &grStats); err != nil {
+		return nil, fmt.Errorf("unable to collect graph root usage for %q: %w", r.store.GraphRoot(), err)
+	}
+	bsize := uint64(grStats.Bsize) //nolint:unconvert,nolintlint // Bsize is not always uint64 on Linux.
+	allocated := bsize * grStats.Blocks
+	info := define.StoreInfo{
+		ImageStore:         imageInfo,
+		ImageCopyTmpDir:    os.Getenv("TMPDIR"),
+		ContainerStore:     conInfo,
+		GraphRoot:          r.store.GraphRoot(),
+		GraphRootAllocated: allocated,
+		GraphRootUsed:      allocated - (bsize * grStats.Bfree),
+		RunRoot:            r.store.RunRoot(),
+		GraphDriverName:    r.store.GraphDriverName(),
+		GraphOptions:       nil,
+		VolumePath:         r.config.Engine.VolumePath,
+		TransientStore:     r.store.TransientStore(),
+	}
+
+	graphOptions := map[string]any{}
+	for _, o := range r.store.GraphOptions() {
+		split := strings.SplitN(o, "=", 2)
+		switch {
+		case strings.HasSuffix(split[0], "mount_program"):
+			ver, err := version.Program(split[1])
+			if err != nil {
+				logrus.Warnf("Failed to retrieve program version for %s: %v", split[1], err)
+			}
+			program := map[string]any{}
+			program["Executable"] = split[1]
+			program["Version"] = ver
+			program["Package"] = version.Package(split[1])
+			graphOptions[split[0]] = program
+		case strings.HasSuffix(split[0], "imagestore"):
+			key := strings.ReplaceAll(split[0], "imagestore", "additionalImageStores")
+			if graphOptions[key] == nil {
+				graphOptions[key] = []string{split[1]}
+			} else {
+				graphOptions[key] = append(graphOptions[key].([]string), split[1])
+			}
+			// Fallthrough to include the `imagestore` key to avoid breaking
+			// Podman v5 API. Should be removed in Podman v6.0.0.
+			fallthrough
+		default:
+			graphOptions[split[0]] = split[1]
+		}
+	}
+	info.GraphOptions = graphOptions
+
 	statusPairs, err := r.store.Status()
 	if err != nil {
 		return nil, err
@@ -180,59 +281,18 @@ func (r *Runtime) storeInfo() (map[string]interface{}, error) {
 	for _, pair := range statusPairs {
 		status[pair[0]] = pair[1]
 	}
-	info["GraphStatus"] = status
-	images, err := r.store.Images()
-	if err != nil {
-		return nil, errors.Wrapf(err, "error getting number of images")
-	}
-	info["ImageStore"] = map[string]interface{}{
-		"number": len(images),
-	}
-
-	containers, err := r.store.Containers()
-	if err != nil {
-		return nil, errors.Wrapf(err, "error getting number of containers")
-	}
-	info["ContainerStore"] = map[string]interface{}{
-		"number": len(containers),
-	}
-
-	return info, nil
-}
-
-func readKernelVersion() (string, error) {
-	buf, err := ioutil.ReadFile("/proc/version")
-	if err != nil {
-		return "", err
-	}
-	f := bytes.Fields(buf)
-	if len(f) < 2 {
-		return string(bytes.TrimSpace(buf)), nil
-	}
-	return string(f[2]), nil
-}
-
-func readUptime() (string, error) {
-	buf, err := ioutil.ReadFile("/proc/uptime")
-	if err != nil {
-		return "", err
-	}
-	f := bytes.Fields(buf)
-	if len(f) < 1 {
-		return "", fmt.Errorf("invalid uptime")
-	}
-	return string(f[0]), nil
+	info.GraphStatus = status
+	return &info, nil
 }
 
 // GetHostDistributionInfo returns a map containing the host's distribution and version
-func (r *Runtime) GetHostDistributionInfo() map[string]string {
-	dist := make(map[string]string)
-
+func (r *Runtime) GetHostDistributionInfo() define.DistributionInfo {
 	// Populate values in case we cannot find the values
 	// or the file
-	dist["Distribution"] = "unknown"
-	dist["Version"] = "unknown"
-
+	dist := define.DistributionInfo{
+		Distribution: "unknown",
+		Version:      "unknown",
+	}
 	f, err := os.Open("/etc/os-release")
 	if err != nil {
 		return dist
@@ -241,11 +301,17 @@ func (r *Runtime) GetHostDistributionInfo() map[string]string {
 
 	l := bufio.NewScanner(f)
 	for l.Scan() {
-		if strings.HasPrefix(l.Text(), "ID=") {
-			dist["Distribution"] = strings.TrimPrefix(l.Text(), "ID=")
+		if after, ok := strings.CutPrefix(l.Text(), "ID="); ok {
+			dist.Distribution = strings.Trim(after, "\"")
 		}
-		if strings.HasPrefix(l.Text(), "VERSION_ID=") {
-			dist["Version"] = strings.Trim(strings.TrimPrefix(l.Text(), "VERSION_ID="), "\"")
+		if after, ok := strings.CutPrefix(l.Text(), "VARIANT_ID="); ok {
+			dist.Variant = strings.Trim(after, "\"")
+		}
+		if after, ok := strings.CutPrefix(l.Text(), "VERSION_ID="); ok {
+			dist.Version = strings.Trim(after, "\"")
+		}
+		if after, ok := strings.CutPrefix(l.Text(), "VERSION_CODENAME="); ok {
+			dist.Codename = strings.Trim(after, "\"")
 		}
 	}
 	return dist

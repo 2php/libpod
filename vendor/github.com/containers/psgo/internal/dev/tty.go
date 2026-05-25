@@ -73,7 +73,7 @@ func TTYs() (*[]TTY, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer devDir.Close()
+	defer devDir.Close() //nolint:errcheck
 
 	devices := []string{}
 	devTTYs, err := devDir.Readdirnames(0)
@@ -91,7 +91,7 @@ func TTYs() (*[]TTY, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer devPTSDir.Close()
+	defer devPTSDir.Close() //nolint:errcheck
 
 	devPTSs, err := devPTSDir.Readdirnames(0)
 	if err != nil {
@@ -113,8 +113,9 @@ func TTYs() (*[]TTY, error) {
 		}
 		s := fi.Sys().(*syscall.Stat_t)
 		t := TTY{
-			Minor: minDevNum(s.Rdev),
-			Major: majDevNum(s.Rdev),
+			// Rdev is type uint32 on mips arch so we have to cast to uint64
+			Minor: minDevNum(uint64(s.Rdev)),
+			Major: majDevNum(uint64(s.Rdev)),
 			Path:  dev,
 		}
 		ttys = append(ttys, t)

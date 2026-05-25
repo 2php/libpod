@@ -1,110 +1,56 @@
+//go:build !remote && (linux || freebsd)
+
 package libpod
 
 import (
-	"io/ioutil"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/containers/libpod/libpod/config"
-	"github.com/containers/libpod/libpod/define"
-	"github.com/containers/libpod/libpod/lock"
-	"github.com/containers/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.podman.io/common/pkg/config"
+	"go.podman.io/podman/v6/libpod/define"
+	"go.podman.io/podman/v6/libpod/lock"
+	"go.podman.io/storage"
 )
 
-// Returns state, tmp directory containing all state files, lock manager, and
-// error.
-// Closing the state and removing the given tmp directory should be sufficient
-// to clean up.
-type emptyStateFunc func() (State, string, lock.Manager, error)
+type emptyStateFunc func(t *testing.T) (State, lock.Manager)
 
-const (
-	tmpDirPrefix = "libpod_state_test_"
-)
+var testedStates = map[string]emptyStateFunc{
+	"sqlite": getEmptySqliteState,
+}
 
-var (
-	testedStates = map[string]emptyStateFunc{
-		"in-memory": getEmptyInMemoryState,
-		"boltdb":    getEmptyBoltState,
-	}
-)
-
-// Get an empty BoltDB state for use in tests
-func getEmptyBoltState() (s State, p string, m lock.Manager, err error) {
-	tmpDir, err := ioutil.TempDir("", tmpDirPrefix)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	defer func() {
-		if err != nil {
-			os.RemoveAll(tmpDir)
-		}
-	}()
-
-	dbPath := filepath.Join(tmpDir, "db.sql")
-
+func getEmptySqliteState(t *testing.T) (State, lock.Manager) {
+	t.Helper()
+	tmpDir := t.TempDir()
 	lockManager, err := lock.NewInMemoryManager(16)
-	if err != nil {
-		return nil, "", nil, err
-	}
+	require.NoError(t, err)
 
 	runtime := new(Runtime)
 	runtime.config = new(config.Config)
-	runtime.config.StorageConfig = storage.StoreOptions{}
+	runtime.storageConfig = storage.StoreOptions{}
+	runtime.storageSet = storageSet{}
 	runtime.lockManager = lockManager
 
-	state, err := NewBoltState(dbPath, runtime)
-	if err != nil {
-		return nil, "", nil, err
-	}
+	runtime.storageConfig.GraphRoot = tmpDir
+	runtime.storageSet.StaticDirSet = true
 
-	return state, tmpDir, lockManager, nil
-}
+	state, err := NewSqliteState(runtime)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		state.Close()
+	})
 
-// Get an empty in-memory state for use in tests
-func getEmptyInMemoryState() (s State, p string, m lock.Manager, err error) {
-	tmpDir, err := ioutil.TempDir("", tmpDirPrefix)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	defer func() {
-		if err != nil {
-			os.RemoveAll(tmpDir)
-		}
-	}()
-
-	state, err := NewInMemoryState()
-	if err != nil {
-		return nil, "", nil, err
-	}
-
-	lockManager, err := lock.NewInMemoryManager(16)
-	if err != nil {
-		return nil, "", nil, err
-	}
-
-	return state, tmpDir, lockManager, nil
+	return state, lockManager
 }
 
 func runForAllStates(t *testing.T, testFunc func(*testing.T, State, lock.Manager)) {
 	for stateName, stateFunc := range testedStates {
-		state, path, manager, err := stateFunc()
-		if err != nil {
-			t.Fatalf("Error initializing state %s: %v", stateName, err)
-		}
-		defer os.RemoveAll(path)
-		defer state.Close()
-
-		success := t.Run(stateName, func(t *testing.T) {
+		t.Run(stateName, func(t *testing.T) {
+			state, manager := stateFunc(t)
 			testFunc(t, state, manager)
 		})
-		if !success {
-			t.Fail()
-		}
 	}
 }
 
@@ -157,7 +103,7 @@ func TestGetContainerPodSameIDFails(t *testing.T) {
 }
 
 func TestAddInvalidContainerFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.AddContainer(&Container{config: &ContainerConfig{ID: "1234"}})
 		assert.Error(t, err)
 	})
@@ -176,7 +122,7 @@ func TestAddDuplicateCtrIDFails(t *testing.T) {
 		err = state.AddContainer(testCtr2)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(ctrs))
 	})
@@ -195,7 +141,7 @@ func TestAddDuplicateCtrNameFails(t *testing.T) {
 		err = state.AddContainer(testCtr2)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(ctrs))
 	})
@@ -214,48 +160,7 @@ func TestAddCtrPodDupIDFails(t *testing.T) {
 		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(ctrs))
-	})
-}
-
-func TestAddCtrPodDupNameFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-		testCtr, err := getTestContainer(strings.Repeat("2", 32), testPod.Name(), manager)
-		assert.NoError(t, err)
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr)
-		assert.Error(t, err)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(ctrs))
-	})
-}
-
-func TestAddCtrInPodFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testCtr, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Pod = testPod.ID()
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr)
-		assert.Error(t, err)
-
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 	})
@@ -279,13 +184,13 @@ func TestAddCtrDepInPodFails(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
 		err = state.AddContainer(testCtr2)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		require.Len(t, ctrs, 1)
 
@@ -293,169 +198,22 @@ func TestAddCtrDepInPodFails(t *testing.T) {
 	})
 }
 
-func TestAddCtrDepInSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr1, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-		testCtr2, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-
-		testCtr2.config.UserNsCtr = testCtr1.config.ID
-
-		testCtr1.config.Namespace = "test1"
-		testCtr2.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr1)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr2)
-		assert.NoError(t, err)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 2, len(ctrs))
-	})
-}
-
-func TestAddCtrDepInDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr1, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-		testCtr2, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-
-		testCtr2.config.UserNsCtr = testCtr1.config.ID
-
-		testCtr1.config.Namespace = "test1"
-		testCtr2.config.Namespace = "test2"
-
-		err = state.AddContainer(testCtr1)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr2)
-		assert.Error(t, err)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ctrs))
-
-		testContainersEqual(t, ctrs[0], testCtr1, true)
-	})
-}
-
-func TestAddCtrSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		retrievedCtr, err := state.Container(testCtr.ID())
-		assert.NoError(t, err)
-
-		testContainersEqual(t, retrievedCtr, testCtr, true)
-	})
-}
-
-func TestAddCtrDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr)
-		assert.Error(t, err)
-
-		err = state.SetNamespace("")
-		assert.NoError(t, err)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(ctrs))
-	})
-}
-
 func TestGetNonexistentContainerFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.Container("does not exist")
 		assert.Error(t, err)
 	})
 }
 
 func TestGetContainerWithEmptyIDFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.Container("")
 		assert.Error(t, err)
 	})
 }
 
-func TestGetContainerInDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test2"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		_, err = state.Container(testCtr.ID())
-		assert.Error(t, err)
-	})
-}
-
-func TestGetContainerInSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		ctr, err := state.Container(testCtr.ID())
-		assert.NoError(t, err)
-
-		testContainersEqual(t, ctr, testCtr, true)
-	})
-}
-
-func TestGetContainerInNamespaceWhileNotInNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		ctr, err := state.Container(testCtr.ID())
-		assert.NoError(t, err)
-
-		testContainersEqual(t, ctr, testCtr, true)
-	})
-}
-
 func TestLookupContainerWithEmptyIDFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.LookupContainer("")
 		assert.Error(t, err)
 
@@ -465,7 +223,7 @@ func TestLookupContainerWithEmptyIDFails(t *testing.T) {
 }
 
 func TestLookupNonexistentContainerFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.LookupContainer("does not exist")
 		assert.Error(t, err)
 
@@ -581,87 +339,15 @@ func TestLookupCtrByPodIDFails(t *testing.T) {
 	})
 }
 
-func TestLookupCtrInSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		ctr, err := state.LookupContainer(testCtr.ID())
-		assert.NoError(t, err)
-		testContainersEqual(t, ctr, testCtr, true)
-
-		ctrID, err := state.LookupContainerID(testCtr.ID())
-		assert.NoError(t, err)
-		assert.Equal(t, ctrID, testCtr.ID())
-	})
-}
-
-func TestLookupCtrInDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		_, err = state.LookupContainer(testCtr.ID())
-		assert.Error(t, err)
-
-		_, err = state.LookupContainerID(testCtr.ID())
-		assert.Error(t, err)
-	})
-}
-
-func TestLookupContainerMatchInDifferentNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr1, err := getTestContainer(strings.Repeat("0", 32), "test1", manager)
-		assert.NoError(t, err)
-		testCtr1.config.Namespace = "test2"
-		testCtr2, err := getTestContainer(strings.Repeat("0", 31)+"1", "test2", manager)
-		assert.NoError(t, err)
-		testCtr2.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr1)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr2)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		ctr, err := state.LookupContainer("000")
-		assert.NoError(t, err)
-		testContainersEqual(t, ctr, testCtr2, true)
-
-		ctrID, err := state.LookupContainerID("000")
-		assert.NoError(t, err)
-		assert.Equal(t, ctrID, testCtr2.ID())
-	})
-}
-
 func TestHasContainerEmptyIDFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.HasContainer("")
 		assert.Error(t, err)
 	})
 }
 
 func TestHasContainerNoSuchContainerReturnsFalse(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		exists, err := state.HasContainer("does not exist")
 		assert.NoError(t, err)
 		assert.False(t, exists)
@@ -696,44 +382,6 @@ func TestHasContainerPodIDIsFalse(t *testing.T) {
 	})
 }
 
-func TestHasContainerSameNamespaceIsTrue(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		exists, err := state.HasContainer(testCtr.ID())
-		assert.NoError(t, err)
-		assert.True(t, exists)
-	})
-}
-
-func TestHasContainerDifferentNamespaceIsFalse(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		exists, err := state.HasContainer(testCtr.ID())
-		assert.NoError(t, err)
-		assert.False(t, exists)
-	})
-}
-
 func TestSaveAndUpdateContainer(t *testing.T) {
 	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
 		testCtr, err := getTestCtr1(manager)
@@ -744,36 +392,6 @@ func TestSaveAndUpdateContainer(t *testing.T) {
 
 		retrievedCtr, err := state.Container(testCtr.ID())
 		require.NoError(t, err)
-
-		retrievedCtr.state.State = define.ContainerStateStopped
-		retrievedCtr.state.ExitCode = 127
-		retrievedCtr.state.FinishedTime = time.Now()
-
-		err = state.SaveContainer(retrievedCtr)
-		assert.NoError(t, err)
-
-		err = state.UpdateContainer(testCtr)
-		assert.NoError(t, err)
-
-		testContainersEqual(t, testCtr, retrievedCtr, false)
-	})
-}
-
-func TestSaveAndUpdateContainerSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		retrievedCtr, err := state.Container(testCtr.ID())
-		assert.NoError(t, err)
 
 		retrievedCtr.state.State = define.ContainerStateStopped
 		retrievedCtr.state.ExitCode = 127
@@ -801,32 +419,14 @@ func TestUpdateContainerNotInDatabaseReturnsError(t *testing.T) {
 }
 
 func TestUpdateInvalidContainerReturnsError(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.UpdateContainer(&Container{config: &ContainerConfig{ID: "1234"}})
 		assert.Error(t, err)
 	})
 }
 
-func TestUpdateContainerNotInNamespaceReturnsError(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.UpdateContainer(testCtr)
-		assert.Error(t, err)
-	})
-}
-
 func TestSaveInvalidContainerReturnsError(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.SaveContainer(&Container{config: &ContainerConfig{ID: "1234"}})
 		assert.Error(t, err)
 	})
@@ -843,24 +443,6 @@ func TestSaveContainerNotInStateReturnsError(t *testing.T) {
 	})
 }
 
-func TestSaveContainerNotInNamespaceReturnsError(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.SaveContainer(testCtr)
-		assert.Error(t, err)
-	})
-}
-
 func TestRemoveContainer(t *testing.T) {
 	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
 		testCtr, err := getTestCtr1(manager)
@@ -869,62 +451,32 @@ func TestRemoveContainer(t *testing.T) {
 		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(ctrs))
 
 		err = state.RemoveContainer(testCtr)
 		assert.NoError(t, err)
 
-		ctrs2, err := state.AllContainers()
+		ctrs2, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs2))
 	})
 }
 
-func TestRemoveNonexistantContainerFails(t *testing.T) {
+func TestRemoveNonexistentContainerFails(t *testing.T) {
 	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
 		testCtr, err := getTestCtr1(manager)
 		assert.NoError(t, err)
 
 		err = state.RemoveContainer(testCtr)
 		assert.Error(t, err)
-		assert.False(t, testCtr.valid)
-	})
-}
-
-func TestRemoveContainerNotInNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ctrs))
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.RemoveContainer(testCtr)
-		assert.Error(t, err)
-
-		err = state.SetNamespace("")
-		assert.NoError(t, err)
-
-		ctrs2, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ctrs2))
 	})
 }
 
 func TestGetAllContainersOnNewStateIsEmpty(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		ctrs, err := state.AllContainers()
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 	})
@@ -938,7 +490,7 @@ func TestGetAllContainersWithOneContainer(t *testing.T) {
 		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		require.Len(t, ctrs, 1)
 
@@ -959,60 +511,14 @@ func TestGetAllContainersTwoContainers(t *testing.T) {
 		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(ctrs))
 	})
 }
 
-func TestGetAllContainersNoContainerInNamespace(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(ctrs))
-	})
-}
-
-func TestGetContainerOneContainerInNamespace(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr1, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr1.config.Namespace = "test1"
-
-		testCtr2, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr1)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr2)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ctrs))
-
-		testContainersEqual(t, ctrs[0], testCtr1, true)
-	})
-}
-
 func TestContainerInUseInvalidContainer(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.ContainerInUse(&Container{})
 		assert.Error(t, err)
 	})
@@ -1022,24 +528,6 @@ func TestContainerInUseCtrNotInState(t *testing.T) {
 	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
 		testCtr, err := getTestCtr1(manager)
 		assert.NoError(t, err)
-		_, err = state.ContainerInUse(testCtr)
-		assert.Error(t, err)
-	})
-}
-
-func TestContainerInUseCtrNotInNamespace(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
 		_, err = state.ContainerInUse(testCtr)
 		assert.Error(t, err)
 	})
@@ -1212,7 +700,7 @@ func TestCannotRemoveContainerWithDependency(t *testing.T) {
 		err = state.RemoveContainer(testCtr1)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(ctrs))
 	})
@@ -1236,7 +724,7 @@ func TestCannotRemoveContainerWithGenericDependency(t *testing.T) {
 		err = state.RemoveContainer(testCtr1)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(ctrs))
 	})
@@ -1263,7 +751,7 @@ func TestCanRemoveContainerAfterDependencyRemoved(t *testing.T) {
 		err = state.RemoveContainer(testCtr1)
 		assert.NoError(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 	})
@@ -1291,7 +779,7 @@ func TestCanRemoveContainerAfterDependencyRemovedDuplicate(t *testing.T) {
 		err = state.RemoveContainer(testCtr1)
 		assert.NoError(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 	})
@@ -1313,7 +801,7 @@ func TestCannotUsePodAsDependency(t *testing.T) {
 		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 	})
@@ -1329,7 +817,7 @@ func TestCannotUseBadIDAsDependency(t *testing.T) {
 		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 	})
@@ -1345,14 +833,14 @@ func TestCannotUseBadIDAsGenericDependency(t *testing.T) {
 		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
 
-		ctrs, err := state.AllContainers()
+		ctrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 	})
 }
 
 func TestRewriteContainerConfigDoesNotExist(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.RewriteContainerConfig(&Container{}, &ContainerConfig{})
 		assert.Error(t, err)
 	})
@@ -1388,7 +876,7 @@ func TestRewriteContainerConfigRewritesConfig(t *testing.T) {
 }
 
 func TestRewritePodConfigDoesNotExist(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.RewritePodConfig(&Pod{}, &PodConfig{})
 		assert.Error(t, err)
 	})
@@ -1424,14 +912,14 @@ func TestRewritePodConfigRewritesConfig(t *testing.T) {
 }
 
 func TestGetPodDoesNotExist(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.Pod("doesnotexist")
 		assert.Error(t, err)
 	})
 }
 
 func TestGetPodEmptyID(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.Pod("")
 		assert.Error(t, err)
 	})
@@ -1487,7 +975,7 @@ func TestGetNotExistPodWithPods(t *testing.T) {
 		err = state.AddPod(testPod2)
 		assert.NoError(t, err)
 
-		_, err = state.Pod("notexist")
+		_, err = state.Pod("nonexistent")
 		assert.Error(t, err)
 	})
 }
@@ -1505,53 +993,15 @@ func TestGetPodByCtrID(t *testing.T) {
 	})
 }
 
-func TestGetPodInNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		statePod, err := state.Pod(testPod.ID())
-		assert.NoError(t, err)
-
-		testPodsEqual(t, statePod, testPod, true)
-	})
-}
-
-func TestGetPodPodNotInNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		_, err = state.Pod(testPod.ID())
-		assert.Error(t, err)
-	})
-}
-
 func TestLookupPodEmptyID(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.LookupPod("")
 		assert.Error(t, err)
 	})
 }
 
 func TestLookupNotExistPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.LookupPod("doesnotexist")
 		assert.Error(t, err)
 	})
@@ -1647,82 +1097,16 @@ func TestLookupPodByCtrName(t *testing.T) {
 	})
 }
 
-func TestLookupPodInSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		statePod, err := state.LookupPod(testPod.ID())
-		assert.NoError(t, err)
-
-		testPodsEqual(t, statePod, testPod, true)
-	})
-}
-
-func TestLookupPodInDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		_, err = state.LookupPod(testPod.ID())
-		assert.Error(t, err)
-	})
-}
-
-func TestLookupPodOneInDifferentNamespaceFindsRightPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod1, err := getTestPod(strings.Repeat("1", 32), "test1", manager)
-		assert.NoError(t, err)
-
-		testPod1.config.Namespace = "test1"
-
-		testPod2, err := getTestPod(strings.Repeat("1", 31)+"2", "test2", manager)
-		assert.NoError(t, err)
-
-		testPod2.config.Namespace = "test2"
-
-		err = state.AddPod(testPod1)
-		assert.NoError(t, err)
-
-		err = state.AddPod(testPod2)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		pod, err := state.LookupPod(strings.Repeat("1", 5))
-		assert.NoError(t, err)
-
-		testPodsEqual(t, pod, testPod1, true)
-	})
-}
-
 func TestHasPodEmptyIDErrors(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.HasPod("")
 		assert.Error(t, err)
 	})
 }
 
 func TestHasPodNoSuchPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		exist, err := state.HasPod("notexist")
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
+		exist, err := state.HasPod("nonexistent")
 		assert.NoError(t, err)
 		assert.False(t, exist)
 	})
@@ -1770,46 +1154,8 @@ func TestHasPodCtrIDFalse(t *testing.T) {
 	})
 }
 
-func TestHasPodSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		exist, err := state.HasPod(testPod.ID())
-		assert.NoError(t, err)
-		assert.True(t, exist)
-	})
-}
-
-func TestHasPodDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		exist, err := state.HasPod(testPod.ID())
-		assert.NoError(t, err)
-		assert.False(t, exist)
-	})
-}
-
 func TestAddPodInvalidPodErrors(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.AddPod(&Pod{config: &PodConfig{}})
 		assert.Error(t, err)
 	})
@@ -1911,71 +1257,8 @@ func TestAddPodCtrIDConflictFails(t *testing.T) {
 	})
 }
 
-func TestAddPodCtrNameConflictFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testPod, err := getTestPod(strings.Repeat("3", 32), testCtr.Name(), manager)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.AddPod(testPod)
-		assert.Error(t, err)
-
-		allPods, err := state.AllPods()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(allPods))
-	})
-}
-
-func TestAddPodSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		allPods, err := state.AllPods()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(allPods))
-
-		testPodsEqual(t, allPods[0], testPod, true)
-	})
-}
-
-func TestAddPodDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.AddPod(testPod)
-		assert.Error(t, err)
-
-		err = state.SetNamespace("")
-		assert.NoError(t, err)
-
-		allPods, err := state.AllPods()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(allPods))
-	})
-}
-
 func TestRemovePodInvalidPodErrors(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.RemovePod(&Pod{config: &PodConfig{}})
 		assert.Error(t, err)
 	})
@@ -2046,7 +1329,7 @@ func TestRemovePodNotEmptyFails(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
 		err = state.RemovePod(testPod)
@@ -2070,10 +1353,10 @@ func TestRemovePodAfterEmptySucceeds(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
-		err = state.RemoveContainerFromPod(testPod, testCtr)
+		err = state.RemoveContainer(testCtr)
 		assert.NoError(t, err)
 
 		err = state.RemovePod(testPod)
@@ -2085,33 +1368,8 @@ func TestRemovePodAfterEmptySucceeds(t *testing.T) {
 	})
 }
 
-func TestRemovePodNotInNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.RemovePod(testPod)
-		assert.Error(t, err)
-
-		err = state.SetNamespace("")
-		assert.NoError(t, err)
-
-		allPods, err := state.AllPods()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(allPods))
-	})
-}
-
 func TestAllPodsEmptyOnEmptyState(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		allPods, err := state.AllPods()
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(allPods))
@@ -2172,56 +1430,8 @@ func TestAllPodsMultiplePods(t *testing.T) {
 	})
 }
 
-func TestAllPodsPodInDifferentNamespaces(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		allPods, err := state.AllPods()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(allPods))
-	})
-}
-
-func TestAllPodsOnePodInDifferentNamespace(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod1, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod1.config.Namespace = "test1"
-
-		testPod2, err := getTestPod2(manager)
-		assert.NoError(t, err)
-
-		testPod2.config.Namespace = "test2"
-
-		err = state.AddPod(testPod1)
-		assert.NoError(t, err)
-
-		err = state.AddPod(testPod2)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		allPods, err := state.AllPods()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(allPods))
-
-		testPodsEqual(t, allPods[0], testPod1, true)
-	})
-}
-
 func TestPodHasContainerNoSuchPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.PodHasContainer(&Pod{config: &PodConfig{}}, strings.Repeat("0", 32))
 		assert.Error(t, err)
 	})
@@ -2287,7 +1497,7 @@ func TestPodHasContainerSucceeds(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
 		exist, err := state.PodHasContainer(testPod, testCtr.ID())
@@ -2296,26 +1506,8 @@ func TestPodHasContainerSucceeds(t *testing.T) {
 	})
 }
 
-func TestPodHasContainerPodNotInNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		_, err = state.PodHasContainer(testPod, strings.Repeat("2", 32))
-		assert.Error(t, err)
-	})
-}
-
 func TestPodContainersByIDInvalidPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.PodContainersByID(&Pod{config: &PodConfig{}})
 		assert.Error(t, err)
 	})
@@ -2328,7 +1520,6 @@ func TestPodContainerdByIDPodNotInState(t *testing.T) {
 
 		_, err = state.PodContainersByID(testPod)
 		assert.Error(t, err)
-		assert.False(t, testPod.valid)
 	})
 }
 
@@ -2359,7 +1550,7 @@ func TestPodContainersByIDOneContainer(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
 		ctrs, err := state.PodContainersByID(testPod)
@@ -2393,21 +1584,21 @@ func TestPodContainersByIDMultipleContainers(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs0))
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
 		ctrs1, err := state.PodContainersByID(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(ctrs1))
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
 		ctrs2, err := state.PodContainersByID(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(ctrs2))
 
-		err = state.AddContainerToPod(testPod, testCtr3)
+		err = state.AddContainer(testCtr3)
 		assert.NoError(t, err)
 
 		ctrs3, err := state.PodContainersByID(testPod)
@@ -2416,26 +1607,8 @@ func TestPodContainersByIDMultipleContainers(t *testing.T) {
 	})
 }
 
-func TestPodContainerByIDPodNotInNamespace(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		_, err = state.PodContainersByID(testPod)
-		assert.Error(t, err)
-	})
-}
-
 func TestPodContainersInvalidPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.PodContainers(&Pod{config: &PodConfig{}})
 		assert.Error(t, err)
 	})
@@ -2448,7 +1621,6 @@ func TestPodContainersPodNotInState(t *testing.T) {
 
 		_, err = state.PodContainers(testPod)
 		assert.Error(t, err)
-		assert.False(t, testPod.valid)
 	})
 }
 
@@ -2479,7 +1651,7 @@ func TestPodContainersOneContainer(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
@@ -2514,21 +1686,21 @@ func TestPodContainersMultipleContainers(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs0))
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
 		ctrs1, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(ctrs1))
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
 		ctrs2, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(ctrs2))
 
-		err = state.AddContainerToPod(testPod, testCtr3)
+		err = state.AddContainer(testCtr3)
 		assert.NoError(t, err)
 
 		ctrs3, err := state.PodContainers(testPod)
@@ -2537,26 +1709,8 @@ func TestPodContainersMultipleContainers(t *testing.T) {
 	})
 }
 
-func TestPodContainersPodNotInNamespace(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		_, err = state.PodContainers(testPod)
-		assert.Error(t, err)
-	})
-}
-
 func TestRemovePodContainersInvalidPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.RemovePodContainers(&Pod{config: &PodConfig{}})
 		assert.Error(t, err)
 	})
@@ -2602,7 +1756,7 @@ func TestRemovePodContainersOneContainer(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
 		err = state.RemovePodContainers(testPod)
@@ -2629,7 +1783,7 @@ func TestRemovePodContainersPreservesCtrOutsidePod(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
 		err = state.AddContainer(testCtr2)
@@ -2642,7 +1796,7 @@ func TestRemovePodContainersPreservesCtrOutsidePod(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(allCtrs))
 	})
@@ -2664,10 +1818,10 @@ func TestRemovePodContainersTwoContainers(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
 		err = state.RemovePodContainers(testPod)
@@ -2696,10 +1850,10 @@ func TestRemovePodContainerDependencyInPod(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
 		err = state.RemovePodContainers(testPod)
@@ -2711,30 +1865,13 @@ func TestRemovePodContainerDependencyInPod(t *testing.T) {
 	})
 }
 
-func TestRemoveContainersNotInNamespace(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.RemovePodContainers(testPod)
-		assert.Error(t, err)
-	})
-}
-
 func TestAddContainerToPodInvalidPod(t *testing.T) {
 	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
 		testCtr, err := getTestCtr1(manager)
 		assert.NoError(t, err)
+		testCtr.config.Pod = "1"
 
-		err = state.AddContainerToPod(&Pod{config: &PodConfig{}}, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
 	})
 }
@@ -2747,7 +1884,7 @@ func TestAddContainerToPodInvalidCtr(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, &Container{config: &ContainerConfig{ID: "1234"}})
+		err = state.AddContainer(&Container{config: &ContainerConfig{ID: "1234"}})
 		assert.Error(t, err)
 
 		ctrs, err := state.PodContainersByID(testPod)
@@ -2765,9 +1902,8 @@ func TestAddContainerToPodPodNotInState(t *testing.T) {
 		assert.NoError(t, err)
 		testCtr.config.Pod = testPod.ID()
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
-		assert.False(t, testPod.valid)
 	})
 }
 
@@ -2783,14 +1919,14 @@ func TestAddContainerToPodSucceeds(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		require.Len(t, ctrs, 1)
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		require.Len(t, allCtrs, 1)
 
@@ -2815,17 +1951,17 @@ func TestAddContainerToPodTwoContainers(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(allCtrs))
 	})
@@ -2846,7 +1982,7 @@ func TestAddContainerToPodWithAddContainer(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
 		err = state.AddContainer(testCtr2)
@@ -2856,7 +1992,7 @@ func TestAddContainerToPodWithAddContainer(t *testing.T) {
 		assert.NoError(t, err)
 		require.Len(t, ctrs, 1)
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(allCtrs))
 
@@ -2882,14 +2018,14 @@ func TestAddContainerToPodCtrIDConflict(t *testing.T) {
 		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.Error(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(allCtrs))
 	})
@@ -2913,14 +2049,14 @@ func TestAddContainerToPodCtrNameConflict(t *testing.T) {
 		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.Error(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(allCtrs))
 	})
@@ -2938,39 +2074,14 @@ func TestAddContainerToPodPodIDConflict(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(allCtrs))
-	})
-}
-
-func TestAddContainerToPodPodNameConflict(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testCtr, err := getTestContainer(strings.Repeat("2", 32), testPod.Name(), manager)
-		assert.NoError(t, err)
-		testCtr.config.Pod = testPod.ID()
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.Error(t, err)
-
-		ctrs, err := state.PodContainers(testPod)
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(ctrs))
-
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(allCtrs))
 	})
@@ -2993,10 +2104,10 @@ func TestAddContainerToPodAddsDependencies(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
 		deps, err := state.ContainerInUse(testCtr1)
@@ -3019,7 +2130,7 @@ func TestAddContainerToPodPodDependencyFails(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
@@ -3041,7 +2152,7 @@ func TestAddContainerToPodBadDependencyFails(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.Error(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
@@ -3069,242 +2180,20 @@ func TestAddContainerToPodDependencyOutsidePodFails(t *testing.T) {
 		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.Error(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(allCtrs))
 
 		deps, err := state.ContainerInUse(testCtr1)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(deps))
-	})
-}
-
-func TestAddContainerToPodDependencyInSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-		testPod.config.Namespace = "test1"
-
-		testCtr1, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-		testCtr1.config.Pod = testPod.ID()
-		testCtr1.config.Namespace = "test1"
-
-		testCtr2, err := getTestCtrN("3", manager)
-		assert.NoError(t, err)
-		testCtr2.config.Pod = testPod.ID()
-		testCtr2.config.IPCNsCtr = testCtr1.ID()
-		testCtr2.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr1)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr2)
-		assert.NoError(t, err)
-
-		deps, err := state.ContainerInUse(testCtr1)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(deps))
-		assert.Equal(t, testCtr2.ID(), deps[0])
-	})
-}
-
-func TestAddContainerToPodDependencyInSeparateNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-		testPod.config.Namespace = "test1"
-
-		testCtr1, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-		testCtr1.config.Pod = testPod.ID()
-		testCtr1.config.Namespace = "test1"
-
-		testCtr2, err := getTestCtrN("3", manager)
-		assert.NoError(t, err)
-		testCtr2.config.Pod = testPod.ID()
-		testCtr2.config.IPCNsCtr = testCtr1.ID()
-		testCtr2.config.Namespace = "test2"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr1)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr2)
-		assert.Error(t, err)
-
-		ctrs, err := state.PodContainers(testPod)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ctrs))
-
-		allCtrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(allCtrs))
-
-		deps, err := state.ContainerInUse(testCtr1)
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(deps))
-	})
-}
-
-func TestAddContainerToPodSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-		testPod.config.Namespace = "test1"
-
-		testCtr, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-		testCtr.config.Namespace = "test1"
-		testCtr.config.Pod = testPod.ID()
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.NoError(t, err)
-
-		allCtrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(allCtrs))
-		testContainersEqual(t, allCtrs[0], testCtr, true)
-	})
-}
-
-func TestAddContainerToPodDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-		testPod.config.Namespace = "test1"
-
-		testCtr, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-		testCtr.config.Namespace = "test2"
-		testCtr.config.Pod = testPod.ID()
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.Error(t, err)
-
-		allCtrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(allCtrs))
-	})
-}
-
-func TestAddContainerToPodNamespaceOnCtrFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testCtr, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-		testCtr.config.Namespace = "test1"
-		testCtr.config.Pod = testPod.ID()
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.Error(t, err)
-
-		allCtrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(allCtrs))
-	})
-}
-
-func TestAddContainerToPodNamespaceOnPodFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-		testPod.config.Namespace = "test1"
-
-		testCtr, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-		testCtr.config.Pod = testPod.ID()
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.Error(t, err)
-
-		allCtrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(allCtrs))
-	})
-}
-
-func TestAddCtrToPodSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testPod, err := getTestPod2(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-		testPod.config.Namespace = "test1"
-		testCtr.config.Pod = testPod.ID()
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.NoError(t, err)
-
-		retrievedCtr, err := state.Container(testCtr.ID())
-		assert.NoError(t, err)
-
-		testContainersEqual(t, retrievedCtr, testCtr, true)
-	})
-}
-
-func TestAddCtrToPodDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testCtr, err := getTestCtr1(manager)
-		assert.NoError(t, err)
-
-		testPod, err := getTestPod2(manager)
-		assert.NoError(t, err)
-
-		testCtr.config.Namespace = "test1"
-		testPod.config.Namespace = "test1"
-		testCtr.config.Pod = testPod.ID()
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.Error(t, err)
-
-		err = state.SetNamespace("")
-		assert.NoError(t, err)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(ctrs))
 	})
 }
 
@@ -3312,8 +2201,9 @@ func TestRemoveContainerFromPodBadPodFails(t *testing.T) {
 	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
 		testCtr, err := getTestCtr1(manager)
 		assert.NoError(t, err)
+		testCtr.config.Pod = "1"
 
-		err = state.RemoveContainerFromPod(&Pod{config: &PodConfig{}}, testCtr)
+		err = state.RemoveContainer(testCtr)
 		assert.Error(t, err)
 	})
 }
@@ -3327,10 +2217,8 @@ func TestRemoveContainerFromPodPodNotInStateFails(t *testing.T) {
 		assert.NoError(t, err)
 		testCtr.config.Pod = testPod.ID()
 
-		err = state.RemoveContainerFromPod(testPod, testCtr)
+		err = state.RemoveContainer(testCtr)
 		assert.Error(t, err)
-
-		assert.False(t, testPod.valid)
 	})
 }
 
@@ -3346,35 +2234,10 @@ func TestRemoveContainerFromPodCtrNotInStateFails(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.RemoveContainerFromPod(testPod, testCtr)
+		err = state.RemoveContainer(testCtr)
 		assert.Error(t, err)
 
 		assert.False(t, testCtr.valid)
-	})
-}
-
-func TestRemoveContainerFromPodCtrNotInPodFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testCtr, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainer(testCtr)
-		assert.NoError(t, err)
-
-		err = state.RemoveContainerFromPod(testPod, testCtr)
-		assert.Error(t, err)
-
-		assert.True(t, testCtr.valid)
-
-		ctrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ctrs))
 	})
 }
 
@@ -3390,17 +2253,17 @@ func TestRemoveContainerFromPodSucceeds(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr)
+		err = state.AddContainer(testCtr)
 		assert.NoError(t, err)
 
-		err = state.RemoveContainerFromPod(testPod, testCtr)
+		err = state.RemoveContainer(testCtr)
 		assert.NoError(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(allCtrs))
 	})
@@ -3423,20 +2286,20 @@ func TestRemoveContainerFromPodWithDependencyFails(t *testing.T) {
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
-		err = state.RemoveContainerFromPod(testPod, testCtr1)
+		err = state.RemoveContainer(testCtr1)
 		assert.Error(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 2, len(allCtrs))
 	})
@@ -3459,103 +2322,30 @@ func TestRemoveContainerFromPodWithDependencySucceedsAfterDepRemoved(t *testing.
 		err = state.AddPod(testPod)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr1)
+		err = state.AddContainer(testCtr1)
 		assert.NoError(t, err)
 
-		err = state.AddContainerToPod(testPod, testCtr2)
+		err = state.AddContainer(testCtr2)
 		assert.NoError(t, err)
 
-		err = state.RemoveContainerFromPod(testPod, testCtr2)
+		err = state.RemoveContainer(testCtr2)
 		assert.NoError(t, err)
 
-		err = state.RemoveContainerFromPod(testPod, testCtr1)
-		assert.NoError(t, err)
-
-		ctrs, err := state.PodContainers(testPod)
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(ctrs))
-
-		allCtrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 0, len(allCtrs))
-	})
-}
-
-func TestRemoveContainerFromPodSameNamespaceSucceeds(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		testCtr, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-		testCtr.config.Pod = testPod.ID()
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		err = state.RemoveContainerFromPod(testPod, testCtr)
+		err = state.RemoveContainer(testCtr1)
 		assert.NoError(t, err)
 
 		ctrs, err := state.PodContainers(testPod)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(ctrs))
 
-		allCtrs, err := state.AllContainers()
+		allCtrs, err := state.AllContainers(false)
 		assert.NoError(t, err)
 		assert.Equal(t, 0, len(allCtrs))
-	})
-}
-
-func TestRemoveContainerFromPodDifferentNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		testCtr, err := getTestCtr2(manager)
-		assert.NoError(t, err)
-		testCtr.config.Pod = testPod.ID()
-
-		testCtr.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.AddContainerToPod(testPod, testCtr)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.RemoveContainerFromPod(testPod, testCtr)
-		assert.Error(t, err)
-
-		err = state.SetNamespace("")
-		assert.NoError(t, err)
-
-		ctrs, err := state.PodContainers(testPod)
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(ctrs))
-
-		allCtrs, err := state.AllContainers()
-		assert.NoError(t, err)
-		assert.Equal(t, 1, len(allCtrs))
 	})
 }
 
 func TestUpdatePodInvalidPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.UpdatePod(&Pod{config: &PodConfig{}})
 		assert.Error(t, err)
 	})
@@ -3571,26 +2361,8 @@ func TestUpdatePodPodNotInStateFails(t *testing.T) {
 	})
 }
 
-func TestUpdatePodNotInNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
-		assert.NoError(t, err)
-
-		err = state.UpdatePod(testPod)
-		assert.Error(t, err)
-	})
-}
-
 func TestSavePodInvalidPod(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		err := state.SavePod(&Pod{config: &PodConfig{}})
 		assert.Error(t, err)
 	})
@@ -3599,24 +2371,6 @@ func TestSavePodInvalidPod(t *testing.T) {
 func TestSavePodPodNotInStateFails(t *testing.T) {
 	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
 		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		err = state.SavePod(testPod)
-		assert.Error(t, err)
-	})
-}
-
-func TestSavePodNotInNamespaceFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test2")
 		assert.NoError(t, err)
 
 		err = state.SavePod(testPod)
@@ -3649,36 +2403,6 @@ func TestSaveAndUpdatePod(t *testing.T) {
 	})
 }
 
-func TestSaveAndUpdatePodSameNamespace(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
-		testPod, err := getTestPod1(manager)
-		assert.NoError(t, err)
-
-		testPod.config.Namespace = "test1"
-
-		err = state.AddPod(testPod)
-		assert.NoError(t, err)
-
-		err = state.SetNamespace("test1")
-		assert.NoError(t, err)
-
-		statePod, err := state.Pod(testPod.ID())
-		assert.NoError(t, err)
-
-		testPodsEqual(t, statePod, testPod, true)
-
-		testPod.state.CgroupPath = "/new/path/for/test"
-
-		err = state.SavePod(testPod)
-		assert.NoError(t, err)
-
-		err = state.UpdatePod(statePod)
-		assert.NoError(t, err)
-
-		testPodsEqual(t, testPod, statePod, false)
-	})
-}
-
 func TestGetContainerConfigSucceeds(t *testing.T) {
 	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
 		testCtr, err := getTestCtr1(manager)
@@ -3694,14 +2418,29 @@ func TestGetContainerConfigSucceeds(t *testing.T) {
 }
 
 func TestGetContainerConfigEmptyIDFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.GetContainerConfig("")
 		assert.Error(t, err)
 	})
 }
+
 func TestGetContainerConfigNonExistentIDFails(t *testing.T) {
-	runForAllStates(t, func(t *testing.T, state State, manager lock.Manager) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
 		_, err := state.GetContainerConfig("does not exist")
 		assert.Error(t, err)
+	})
+}
+
+func TestRemoveVolumeNotInDB(t *testing.T) {
+	runForAllStates(t, func(t *testing.T, state State, _ lock.Manager) {
+		v := &Volume{
+			config: &VolumeConfig{
+				Name: "Test",
+			},
+			valid: true,
+		}
+		err := state.RemoveVolume(v)
+		require.Error(t, err)
+		require.ErrorIs(t, err, define.ErrNoSuchVolume)
 	})
 }

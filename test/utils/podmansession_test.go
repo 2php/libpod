@@ -1,9 +1,9 @@
 package utils_test
 
 import (
-	. "github.com/containers/libpod/test/utils"
-	. "github.com/onsi/ginkgo"
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	. "go.podman.io/podman/v6/test/utils"
 )
 
 var _ = Describe("PodmanSession test", func() {
@@ -38,7 +38,6 @@ var _ = Describe("PodmanSession test", func() {
 		match, backStr = session.GrepString("I am not here")
 		Expect(match).To(Not(BeTrue()))
 		Expect(backStr).To(BeNil())
-
 	})
 
 	It("Test ErrorGrepString", func() {
@@ -49,12 +48,11 @@ var _ = Describe("PodmanSession test", func() {
 		match, backStr = session.ErrorGrepString("I am not here")
 		Expect(match).To(Not(BeTrue()))
 		Expect(backStr).To(BeNil())
-
 	})
 
 	It("Test LineInOutputStartsWith", func() {
-		Expect(session.LineInOuputStartsWith("Podman")).To(BeTrue())
-		Expect(session.LineInOuputStartsWith("Session")).To(Not(BeTrue()))
+		Expect(session.LineInOutputStartsWith("Podman")).To(BeTrue())
+		Expect(session.LineInOutputStartsWith("Session")).To(Not(BeTrue()))
 	})
 
 	It("Test LineInOutputContains", func() {
@@ -86,5 +84,4 @@ var _ = Describe("PodmanSession test", func() {
 		session.WaitWithDefaultTimeout()
 		Expect(session.ExitCode()).Should(Equal(0))
 	})
-
 })

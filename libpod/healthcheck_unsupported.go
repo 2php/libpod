@@ -1,21 +1,23 @@
-// +build !linux
+//go:build !remote && freebsd
 
 package libpod
 
-import "github.com/containers/libpod/libpod/define"
+import (
+	"context"
+)
 
 // createTimer systemd timers for healthchecks of a container
-func (c *Container) createTimer() error {
-	return define.ErrNotImplemented
+func (c *Container) createTimer(_ string, _ bool) error {
+	return nil
 }
 
 // startTimer starts a systemd timer for the healthchecks
-func (c *Container) startTimer() error {
-	return define.ErrNotImplemented
+func (c *Container) startTimer(_ bool) error {
+	return nil
 }
 
-// removeTimer removes the systemd timer and unit files
+// removeTransientFiles removes the systemd timer and unit files
 // for the container
-func (c *Container) removeTimer() error {
-	return define.ErrNotImplemented
+func (c *Container) removeTransientFiles(_ context.Context, _ bool, _ string) error {
+	return nil
 }

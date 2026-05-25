@@ -1,4 +1,10 @@
+.. include:: includes.rst
+
 Reference
 =========
 
-Check out our new in-development `API documentation <_static/api.html>`_
+Show the API documentation for version:
+
+* `latest (main branch) <_static/api.html>`_
+
+.. api-versions::
