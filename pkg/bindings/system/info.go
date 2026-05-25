@@ -4,20 +4,22 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/containers/libpod/libpod/define"
-	"github.com/containers/libpod/pkg/bindings"
+	"go.podman.io/podman/v6/libpod/define"
+	"go.podman.io/podman/v6/pkg/bindings"
 )
 
 // Info returns information about the libpod environment and its stores
-func Info(ctx context.Context) (define.Info, error) {
-	info := define.Info{}
+func Info(ctx context.Context, _ *InfoOptions) (*define.Info, error) {
 	conn, err := bindings.GetClient(ctx)
 	if err != nil {
-		return info, err
+		return nil, err
 	}
-	response, err := conn.DoRequest(nil, http.MethodGet, "/info", nil)
+	response, err := conn.DoRequest(ctx, nil, http.MethodGet, "/info", nil, nil)
 	if err != nil {
-		return info, err
+		return nil, err
 	}
-	return info, response.Process(&info)
+	defer response.Body.Close()
+
+	info := define.Info{}
+	return &info, response.Process(&info)
 }

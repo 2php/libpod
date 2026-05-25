@@ -1,4 +1,4 @@
-// +build !linux
+//go:build !linux
 
 package lock
 
@@ -9,12 +9,12 @@ import "fmt"
 type SHMLockManager struct{}
 
 // NewSHMLockManager is not supported on this platform
-func NewSHMLockManager(path string, numLocks uint32) (Manager, error) {
+func NewSHMLockManager(_ string, _ uint32) (Manager, error) {
 	return nil, fmt.Errorf("not supported")
 }
 
 // OpenSHMLockManager is not supported on this platform
-func OpenSHMLockManager(path string, numLocks uint32) (Manager, error) {
+func OpenSHMLockManager(_ string, _ uint32) (Manager, error) {
 	return nil, fmt.Errorf("not supported")
 }
 
@@ -24,11 +24,21 @@ func (m *SHMLockManager) AllocateLock() (Locker, error) {
 }
 
 // RetrieveLock is not supported on this platform
-func (m *SHMLockManager) RetrieveLock(id string) (Locker, error) {
+func (m *SHMLockManager) RetrieveLock(_ string) (Locker, error) {
 	return nil, fmt.Errorf("not supported")
 }
 
 // FreeAllLocks is not supported on this platform
 func (m *SHMLockManager) FreeAllLocks() error {
 	return fmt.Errorf("not supported")
+}
+
+// AvailableLocks is not supported on this platform
+func (m *SHMLockManager) AvailableLocks() (*uint32, error) {
+	return nil, fmt.Errorf("not supported")
+}
+
+// LocksHeld is not supported on this platform
+func (m *SHMLockManager) LocksHeld() ([]uint32, error) {
+	return nil, fmt.Errorf("not supported")
 }

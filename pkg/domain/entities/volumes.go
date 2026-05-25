@@ -1,92 +1,59 @@
 package entities
 
 import (
-	"time"
+	"io"
+	"net/url"
+
+	"go.podman.io/podman/v6/pkg/domain/entities/types"
 )
 
-// swagger:model VolumeCreate
-type VolumeCreateOptions struct {
-	// New volume's name. Can be left blank
-	Name string `schema:"name"`
-	// Volume driver to use
-	Driver string `schema:"driver"`
-	// User-defined key/value metadata.
-	Label map[string]string `schema:"label"`
-	// Mapping of driver options and values.
-	Options map[string]string `schema:"opts"`
-}
+// VolumeCreateOptions provides details for creating volumes
+type VolumeCreateOptions = types.VolumeCreateOptions
 
-type IdOrNameResponse struct {
-	// The Id or Name of an object
-	IdOrName string
-}
-
-type VolumeConfigResponse struct {
-	// Name is the name of the volume.
-	Name string `json:"Name"`
-	// Driver is the driver used to create the volume.
-	// This will be properly implemented in a future version.
-	Driver string `json:"Driver"`
-	// Mountpoint is the path on the host where the volume is mounted.
-	Mountpoint string `json:"Mountpoint"`
-	// CreatedAt is the date and time the volume was created at. This is not
-	// stored for older Libpod volumes; if so, it will be omitted.
-	CreatedAt time.Time `json:"CreatedAt,omitempty"`
-	// Status is presently unused and provided only for Docker compatibility.
-	// In the future it will be used to return information on the volume's
-	// current state.
-	Status map[string]string `json:"Status,omitempty"`
-	// Labels includes the volume's configured labels, key:value pairs that
-	// can be passed during volume creation to provide information for third
-	// party tools.
-	Labels map[string]string `json:"Labels"`
-	// Scope is unused and provided solely for Docker compatibility. It is
-	// unconditionally set to "local".
-	Scope string `json:"Scope"`
-	// Options is a set of options that were used when creating the volume.
-	// It is presently not used.
-	Options map[string]string `json:"Options"`
-	// UID is the UID that the volume was created with.
-	UID int `json:"UID,omitempty"`
-	// GID is the GID that the volume was created with.
-	GID int `json:"GID,omitempty"`
-	// Anonymous indicates that the volume was created as an anonymous
-	// volume for a specific container, and will be be removed when any
-	// container using it is removed.
-	Anonymous bool `json:"Anonymous,omitempty"`
-}
+type VolumeConfigResponse = types.VolumeConfigResponse
 
 type VolumeRmOptions struct {
-	All   bool
-	Force bool
+	All     bool
+	Force   bool
+	Ignore  bool
+	Timeout *uint
 }
 
-type VolumeRmReport struct {
-	Err error
-	Id  string
-}
+type VolumeRmReport = types.VolumeRmReport
 
-type VolumeInspectOptions struct {
-	All bool
-}
+type VolumeInspectReport = types.VolumeInspectReport
 
-type VolumeInspectReport struct {
-	*VolumeConfigResponse
-}
-
+// VolumePruneOptions describes the options needed to prune volumes.
+// Behavior is determined only by filters (Docker API 1.42+):
+// - when filter "all" is not set or not truthy, only anonymous unused volumes are pruned (default);
+// - when filter "all" is true, all unused volumes are pruned.
 type VolumePruneOptions struct {
-	Force bool
-}
-
-type VolumePruneReport struct {
-	Err error
-	Id  string
+	Filters url.Values `json:"filters" schema:"filters"`
+	DryRun  bool       `json:"dry_run" schema:"dryrun"`
 }
 
 type VolumeListOptions struct {
 	Filter map[string][]string
 }
 
-type VolumeListReport struct {
-	VolumeConfigResponse
+type VolumeListReport = types.VolumeListReport
+
+// VolumeReloadReport describes the response from reload volume plugins
+type VolumeReloadReport = types.VolumeReloadReport
+
+// VolumeMountReport describes the response from volume mount
+type VolumeMountReport = types.VolumeMountReport
+
+// VolumeUnmountReport describes the response from umounting a volume
+type VolumeUnmountReport = types.VolumeUnmountReport
+
+// VolumeExportOptions describes the options required to export a volume.
+type VolumeExportOptions struct {
+	Output io.Writer
+}
+
+// VolumeImportOptions describes the options required to import a volume
+type VolumeImportOptions struct {
+	// Input will be closed upon being fully consumed
+	Input io.Reader
 }

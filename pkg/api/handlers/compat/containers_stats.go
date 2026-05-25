@@ -1,33 +1,38 @@
+//go:build !remote && (linux || freebsd)
+
 package compat
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
-	"github.com/containers/libpod/libpod"
-	"github.com/containers/libpod/libpod/define"
-	"github.com/containers/libpod/pkg/api/handlers/utils"
-	"github.com/containers/libpod/pkg/cgroups"
-	docker "github.com/docker/docker/api/types"
-	"github.com/gorilla/schema"
-	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	"go.podman.io/podman/v6/libpod"
+	"go.podman.io/podman/v6/libpod/define"
+	"go.podman.io/podman/v6/pkg/api/handlers/utils"
+	api "go.podman.io/podman/v6/pkg/api/types"
 )
 
-const DefaultStatsPeriod = 5 * time.Second
+const defaultStatsPeriod = 5 * time.Second
 
 func StatsContainer(w http.ResponseWriter, r *http.Request) {
-	runtime := r.Context().Value("runtime").(*libpod.Runtime)
-	decoder := r.Context().Value("decoder").(*schema.Decoder)
+	runtime := r.Context().Value(api.RuntimeKey).(*libpod.Runtime)
+	decoder := utils.GetDecoder(r)
 
 	query := struct {
-		Stream bool `schema:"stream"`
+		Stream  bool `schema:"stream"`
+		OneShot bool `schema:"one-shot"` // added schema for one shot
 	}{
 		Stream: true,
 	}
 	if err := decoder.Decode(&query, r.URL.Query()); err != nil {
-		utils.Error(w, "Something went wrong.", http.StatusBadRequest, errors.Wrapf(err, "Failed to parse parameters for %s", r.URL.String()))
+		utils.Error(w, http.StatusBadRequest, fmt.Errorf("failed to parse parameters for %s: %w", r.URL.String(), err))
+		return
+	}
+	if query.Stream && query.OneShot { // mismatch. one-shot can only be passed with stream=false
+		utils.Error(w, http.StatusBadRequest, define.ErrInvalidArg)
 		return
 	}
 
@@ -38,146 +43,69 @@ func StatsContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// If the container isn't running, then let's not bother and return
-	// immediately.
-	state, err := ctnr.State()
+	stats, err := ctnr.GetContainerStats(nil)
 	if err != nil {
-		utils.InternalServerError(w, err)
-		return
-	}
-	if state != define.ContainerStateRunning && !query.Stream {
-		utils.InternalServerError(w, define.ErrCtrStateInvalid)
+		utils.InternalServerError(w, fmt.Errorf("failed to obtain Container %s stats: %w", name, err))
 		return
 	}
 
-	stats, err := ctnr.GetContainerStats(&libpod.ContainerStats{})
-	if err != nil {
-		utils.InternalServerError(w, errors.Wrapf(err, "Failed to obtain Container %s stats", name))
-		return
+	coder := json.NewEncoder(w)
+	// Write header and content type.
+	w.WriteHeader(http.StatusOK)
+	w.Header().Set("Content-Type", "application/json")
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
 	}
 
+	// Set up JSON encoder for streaming.
+	coder.SetEscapeHTML(true)
 	var preRead time.Time
 	var preCPUStats CPUStats
 	if query.Stream {
 		preRead = time.Now()
-		systemUsage, _ := cgroups.GetSystemCPUUsage()
-		preCPUStats = CPUStats{
-			CPUUsage: docker.CPUUsage{
-				TotalUsage:        stats.CPUNano,
-				PercpuUsage:       stats.PerCPU,
-				UsageInKernelmode: stats.CPUSystemNano,
-				UsageInUsermode:   stats.CPUNano - stats.CPUSystemNano,
-			},
-			CPU:            stats.CPU,
-			SystemUsage:    systemUsage,
-			OnlineCPUs:     0,
-			ThrottlingData: docker.ThrottlingData{},
-		}
+		preCPUStats = getPreCPUStats(stats)
 	}
 
-	for ok := true; ok; ok = query.Stream {
-		// Container stats
-		stats, err := ctnr.GetContainerStats(stats)
+	onlineCPUs, err := libpod.GetOnlineCPUs(ctnr)
+	if err != nil {
+		utils.InternalServerError(w, err)
+		return
+	}
+
+streamLabel: // A label to flatten the scope
+	select {
+	case <-r.Context().Done():
+		logrus.Debugf("Client connection (container stats) cancelled")
+
+	default:
+		stats, err = ctnr.GetContainerStats(stats)
 		if err != nil {
-			utils.InternalServerError(w, err)
+			logrus.Errorf("Unable to get container stats: %v", err)
 			return
 		}
-		inspect, err := ctnr.Inspect(false)
+		s, err := statsContainerJSON(ctnr, stats, preCPUStats, onlineCPUs)
 		if err != nil {
-			utils.InternalServerError(w, err)
 			return
 		}
-		// Cgroup stats
-		cgroupPath, err := ctnr.CGroupPath()
-		if err != nil {
-			utils.InternalServerError(w, err)
-			return
-		}
-		cgroup, err := cgroups.Load(cgroupPath)
-		if err != nil {
-			utils.InternalServerError(w, err)
-			return
-		}
-		cgroupStat, err := cgroup.Stat()
-		if err != nil {
-			utils.InternalServerError(w, err)
-			return
+		s.Stats.PreRead = preRead
+
+		var jsonOut any
+		if utils.IsLibpodRequest(r) {
+			jsonOut = s
+		} else {
+			jsonOut = DockerStatsJSON(s)
 		}
 
-		// FIXME: network inspection does not yet work entirely
-		net := make(map[string]docker.NetworkStats)
-		networkName := inspect.NetworkSettings.EndpointID
-		if networkName == "" {
-			networkName = "network"
+		if err := coder.Encode(jsonOut); err != nil {
+			logrus.Errorf("Unable to encode stats: %v", err)
+			return
 		}
-		net[networkName] = docker.NetworkStats{
-			RxBytes:    stats.NetInput,
-			RxPackets:  0,
-			RxErrors:   0,
-			RxDropped:  0,
-			TxBytes:    stats.NetOutput,
-			TxPackets:  0,
-			TxErrors:   0,
-			TxDropped:  0,
-			EndpointID: inspect.NetworkSettings.EndpointID,
-			InstanceID: "",
-		}
-
-		systemUsage, _ := cgroups.GetSystemCPUUsage()
-		s := StatsJSON{
-			Stats: Stats{
-				Read:    time.Now(),
-				PreRead: preRead,
-				PidsStats: docker.PidsStats{
-					Current: cgroupStat.Pids.Current,
-					Limit:   0,
-				},
-				BlkioStats: docker.BlkioStats{
-					IoServiceBytesRecursive: toBlkioStatEntry(cgroupStat.Blkio.IoServiceBytesRecursive),
-					IoServicedRecursive:     nil,
-					IoQueuedRecursive:       nil,
-					IoServiceTimeRecursive:  nil,
-					IoWaitTimeRecursive:     nil,
-					IoMergedRecursive:       nil,
-					IoTimeRecursive:         nil,
-					SectorsRecursive:        nil,
-				},
-				CPUStats: CPUStats{
-					CPUUsage: docker.CPUUsage{
-						TotalUsage:        cgroupStat.CPU.Usage.Total,
-						PercpuUsage:       cgroupStat.CPU.Usage.PerCPU,
-						UsageInKernelmode: cgroupStat.CPU.Usage.Kernel,
-						UsageInUsermode:   cgroupStat.CPU.Usage.Total - cgroupStat.CPU.Usage.Kernel,
-					},
-					CPU:         stats.CPU,
-					SystemUsage: systemUsage,
-					OnlineCPUs:  uint32(len(cgroupStat.CPU.Usage.PerCPU)),
-					ThrottlingData: docker.ThrottlingData{
-						Periods:          0,
-						ThrottledPeriods: 0,
-						ThrottledTime:    0,
-					},
-				},
-				PreCPUStats: preCPUStats,
-				MemoryStats: docker.MemoryStats{
-					Usage:             cgroupStat.Memory.Usage.Usage,
-					MaxUsage:          cgroupStat.Memory.Usage.Limit,
-					Stats:             nil,
-					Failcnt:           0,
-					Limit:             cgroupStat.Memory.Usage.Limit,
-					Commit:            0,
-					CommitPeak:        0,
-					PrivateWorkingSet: 0,
-				},
-			},
-			Name:     stats.Name,
-			ID:       stats.ContainerID,
-			Networks: net,
-		}
-
-		utils.WriteJSON(w, http.StatusOK, s)
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
+		}
+
+		if !query.Stream || query.OneShot {
+			return
 		}
 
 		preRead = s.Read
@@ -188,24 +116,7 @@ func StatsContainer(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(bits, &preCPUStats); err != nil {
 			logrus.Errorf("Unable to unmarshal previous stats: %q", err)
 		}
-
-		// Only sleep when we're streaming.
-		if query.Stream {
-			time.Sleep(DefaultStatsPeriod)
-		}
+		time.Sleep(defaultStatsPeriod)
+		goto streamLabel
 	}
-}
-
-func toBlkioStatEntry(entries []cgroups.BlkIOEntry) []docker.BlkioStatEntry {
-	results := make([]docker.BlkioStatEntry, len(entries))
-	for i, e := range entries {
-		bits, err := json.Marshal(e)
-		if err != nil {
-			logrus.Errorf("unable to marshal blkio stats: %q", err)
-		}
-		if err := json.Unmarshal(bits, &results[i]); err != nil {
-			logrus.Errorf("unable to unmarshal blkio stats: %q", err)
-		}
-	}
-	return results
 }

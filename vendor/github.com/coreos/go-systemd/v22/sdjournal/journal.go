@@ -1,4 +1,4 @@
-// Copyright 2015 RedHat, Inc.
+// Copyright 2015 Red Hat, Inc.
 // Copyright 2015 CoreOS, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,11 +17,11 @@
 // systemd journal wrapped around the sd-journal C API.
 //
 // All public read methods map closely to the sd-journal API functions. See the
-// sd-journal.h documentation[1] for information about each function.
+// [sd-journal.h documentation] for information about each function.
 //
-// To write to the journal, see the pure-Go "journal" package
+// To write to the journal, see the pure-Go "journal" package.
 //
-// [1] http://www.freedesktop.org/software/systemd/man/sd-journal.html
+// [sd-journal.h documentation]: http://www.freedesktop.org/software/systemd/man/sd-journal.html
 package sdjournal
 
 // #include <systemd/sd-journal.h>
@@ -59,7 +59,7 @@ package sdjournal
 // void
 // my_sd_journal_close(void *f, sd_journal *j)
 // {
-//   int (*sd_journal_close)(sd_journal *);
+//   void (*sd_journal_close)(sd_journal *);
 //
 //   sd_journal_close = f;
 //   sd_journal_close(j);
@@ -104,7 +104,7 @@ package sdjournal
 // void
 // my_sd_journal_flush_matches(void *f, sd_journal *j)
 // {
-//   int (*sd_journal_flush_matches)(sd_journal *);
+//   void (*sd_journal_flush_matches)(sd_journal *);
 //
 //   sd_journal_flush_matches = f;
 //   sd_journal_flush_matches(j);
@@ -300,7 +300,26 @@ package sdjournal
 //   return sd_journal_get_catalog(j, ret);
 // }
 //
+// int
+// my_sd_id128_get_boot(void *f, sd_id128_t *boot_id)
+// {
+//   int(*sd_id128_get_boot)(sd_id128_t *);
+//
+//   sd_id128_get_boot = f;
+//   return sd_id128_get_boot(boot_id);
+// }
+//
+// char *
+// my_sd_id128_to_string(void *f, sd_id128_t boot_id, char s[SD_ID128_STRING_MAX])
+// {
+//   char *(*sd_id128_to_string)(sd_id128_t, char *);
+//
+//   sd_id128_to_string = f;
+//   return sd_id128_to_string(boot_id, s);
+// }
+//
 import "C"
+
 import (
 	"bytes"
 	"errors"
@@ -371,11 +390,9 @@ const (
 	IndefiniteWait time.Duration = 1<<63 - 1
 )
 
-var (
-	// ErrNoTestCursor gets returned when using TestCursor function and cursor
-	// parameter is not the same as the current cursor position.
-	ErrNoTestCursor = errors.New("Cursor parameter is not the same as current position")
-)
+// ErrNoTestCursor gets returned when using TestCursor function and cursor
+// parameter is not the same as the current cursor position.
+var ErrNoTestCursor = errors.New("Cursor parameter is not the same as current position")
 
 // Journal is a Go wrapper of an sd_journal structure.
 type Journal struct {
@@ -414,7 +431,7 @@ func NewJournal() (j *Journal, err error) {
 	r := C.my_sd_journal_open(sd_journal_open, &j.cjournal, C.SD_JOURNAL_LOCAL_ONLY)
 
 	if r < 0 {
-		return nil, fmt.Errorf("failed to open journal: %s", syscall.Errno(-r).Error())
+		return nil, fmt.Errorf("failed to open journal: %w", syscall.Errno(-r))
 	}
 
 	return j, nil
@@ -435,7 +452,7 @@ func NewJournalFromDir(path string) (j *Journal, err error) {
 
 	r := C.my_sd_journal_open_directory(sd_journal_open_directory, &j.cjournal, p, 0)
 	if r < 0 {
-		return nil, fmt.Errorf("failed to open journal in directory %q: %s", path, syscall.Errno(-r).Error())
+		return nil, fmt.Errorf("failed to open journal in directory %q: %w", path, syscall.Errno(-r))
 	}
 
 	return j, nil
@@ -461,7 +478,7 @@ func NewJournalFromFiles(paths ...string) (j *Journal, err error) {
 
 	r := C.my_sd_journal_open_files(sd_journal_open_files, &j.cjournal, &cPaths[0], 0)
 	if r < 0 {
-		return nil, fmt.Errorf("failed to open journals in paths %q: %s", paths, syscall.Errno(-r).Error())
+		return nil, fmt.Errorf("failed to open journals in paths %q: %w", paths, syscall.Errno(-r))
 	}
 
 	return j, nil
@@ -496,7 +513,7 @@ func (j *Journal) AddMatch(match string) error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to add match: %s", syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to add match: %w", syscall.Errno(-r))
 	}
 
 	return nil
@@ -514,7 +531,7 @@ func (j *Journal) AddDisjunction() error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to add a disjunction in the match list: %s", syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to add a disjunction in the match list: %w", syscall.Errno(-r))
 	}
 
 	return nil
@@ -532,7 +549,7 @@ func (j *Journal) AddConjunction() error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to add a conjunction in the match list: %s", syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to add a conjunction in the match list: %w", syscall.Errno(-r))
 	}
 
 	return nil
@@ -562,7 +579,7 @@ func (j *Journal) Next() (uint64, error) {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return 0, fmt.Errorf("failed to iterate journal: %s", syscall.Errno(-r).Error())
+		return 0, fmt.Errorf("failed to iterate journal: %w", syscall.Errno(-r))
 	}
 
 	return uint64(r), nil
@@ -581,7 +598,7 @@ func (j *Journal) NextSkip(skip uint64) (uint64, error) {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return 0, fmt.Errorf("failed to iterate journal: %s", syscall.Errno(-r).Error())
+		return 0, fmt.Errorf("failed to iterate journal: %w", syscall.Errno(-r))
 	}
 
 	return uint64(r), nil
@@ -599,7 +616,7 @@ func (j *Journal) Previous() (uint64, error) {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return 0, fmt.Errorf("failed to iterate journal: %s", syscall.Errno(-r).Error())
+		return 0, fmt.Errorf("failed to iterate journal: %w", syscall.Errno(-r))
 	}
 
 	return uint64(r), nil
@@ -618,7 +635,7 @@ func (j *Journal) PreviousSkip(skip uint64) (uint64, error) {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return 0, fmt.Errorf("failed to iterate journal: %s", syscall.Errno(-r).Error())
+		return 0, fmt.Errorf("failed to iterate journal: %w", syscall.Errno(-r))
 	}
 
 	return uint64(r), nil
@@ -641,7 +658,7 @@ func (j *Journal) getData(field string) (unsafe.Pointer, C.int, error) {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return nil, 0, fmt.Errorf("failed to read message: %s", syscall.Errno(-r).Error())
+		return nil, 0, fmt.Errorf("failed to read message: %w", syscall.Errno(-r))
 	}
 
 	return d, C.int(l), nil
@@ -736,7 +753,7 @@ func (j *Journal) GetEntry() (*JournalEntry, error) {
 	var realtimeUsec C.uint64_t
 	r = C.my_sd_journal_get_realtime_usec(sd_journal_get_realtime_usec, j.cjournal, &realtimeUsec)
 	if r < 0 {
-		return nil, fmt.Errorf("failed to get realtime timestamp: %s", syscall.Errno(-r).Error())
+		return nil, fmt.Errorf("failed to get realtime timestamp: %w", syscall.Errno(-r))
 	}
 
 	entry.RealtimeTimestamp = uint64(realtimeUsec)
@@ -746,7 +763,7 @@ func (j *Journal) GetEntry() (*JournalEntry, error) {
 
 	r = C.my_sd_journal_get_monotonic_usec(sd_journal_get_monotonic_usec, j.cjournal, &monotonicUsec, &boot_id)
 	if r < 0 {
-		return nil, fmt.Errorf("failed to get monotonic timestamp: %s", syscall.Errno(-r).Error())
+		return nil, fmt.Errorf("failed to get monotonic timestamp: %w", syscall.Errno(-r))
 	}
 
 	entry.MonotonicTimestamp = uint64(monotonicUsec)
@@ -757,7 +774,7 @@ func (j *Journal) GetEntry() (*JournalEntry, error) {
 	r = C.my_sd_journal_get_cursor(sd_journal_get_cursor, j.cjournal, &c)
 	defer C.free(unsafe.Pointer(c))
 	if r < 0 {
-		return nil, fmt.Errorf("failed to get cursor: %s", syscall.Errno(-r).Error())
+		return nil, fmt.Errorf("failed to get cursor: %w", syscall.Errno(-r))
 	}
 
 	entry.Cursor = C.GoString(c)
@@ -773,13 +790,13 @@ func (j *Journal) GetEntry() (*JournalEntry, error) {
 		}
 
 		if r < 0 {
-			return nil, fmt.Errorf("failed to read message field: %s", syscall.Errno(-r).Error())
+			return nil, fmt.Errorf("failed to read message field: %w", syscall.Errno(-r))
 		}
 
 		msg := C.GoStringN((*C.char)(d), C.int(l))
 		kv := strings.SplitN(msg, "=", 2)
 		if len(kv) < 2 {
-			return nil, fmt.Errorf("failed to parse field")
+			return nil, errors.New("failed to parse field")
 		}
 
 		entry.Fields[kv[0]] = kv[1]
@@ -803,7 +820,7 @@ func (j *Journal) SetDataThreshold(threshold uint64) error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to set data threshold: %s", syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to set data threshold: %w", syscall.Errno(-r))
 	}
 
 	return nil
@@ -826,7 +843,7 @@ func (j *Journal) GetRealtimeUsec() (uint64, error) {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return 0, fmt.Errorf("failed to get realtime timestamp: %s", syscall.Errno(-r).Error())
+		return 0, fmt.Errorf("failed to get realtime timestamp: %w", syscall.Errno(-r))
 	}
 
 	return uint64(usec), nil
@@ -850,7 +867,7 @@ func (j *Journal) GetMonotonicUsec() (uint64, error) {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return 0, fmt.Errorf("failed to get monotonic timestamp: %s", syscall.Errno(-r).Error())
+		return 0, fmt.Errorf("failed to get monotonic timestamp: %w", syscall.Errno(-r))
 	}
 
 	return uint64(usec), nil
@@ -875,7 +892,7 @@ func (j *Journal) GetCursor() (string, error) {
 	defer C.free(unsafe.Pointer(d))
 
 	if r < 0 {
-		return "", fmt.Errorf("failed to get cursor: %s", syscall.Errno(-r).Error())
+		return "", fmt.Errorf("failed to get cursor: %w", syscall.Errno(-r))
 	}
 
 	cursor := C.GoString(d)
@@ -899,7 +916,7 @@ func (j *Journal) TestCursor(cursor string) error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to test to cursor %q: %s", cursor, syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to test to cursor %q: %w", cursor, syscall.Errno(-r))
 	} else if r == 0 {
 		return ErrNoTestCursor
 	}
@@ -921,14 +938,14 @@ func (j *Journal) SeekHead() error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to seek to head of journal: %s", syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to seek to head of journal: %w", syscall.Errno(-r))
 	}
 
 	return nil
 }
 
 // SeekTail may be used to seek to the end of the journal, i.e. the most recent
-// available entry. This call must be followed by a call to Next before any
+// available entry. This call must be followed by a call to Previous before any
 // call to Get* will return data about the last element.
 func (j *Journal) SeekTail() error {
 	sd_journal_seek_tail, err := getFunction("sd_journal_seek_tail")
@@ -941,7 +958,7 @@ func (j *Journal) SeekTail() error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to seek to tail of journal: %s", syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to seek to tail of journal: %w", syscall.Errno(-r))
 	}
 
 	return nil
@@ -961,7 +978,7 @@ func (j *Journal) SeekRealtimeUsec(usec uint64) error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to seek to %d: %s", usec, syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to seek to %d: %w", usec, syscall.Errno(-r))
 	}
 
 	return nil
@@ -984,7 +1001,7 @@ func (j *Journal) SeekCursor(cursor string) error {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return fmt.Errorf("failed to seek to cursor %q: %s", cursor, syscall.Errno(-r).Error())
+		return fmt.Errorf("failed to seek to cursor %q: %w", cursor, syscall.Errno(-r))
 	}
 
 	return nil
@@ -1031,7 +1048,7 @@ func (j *Journal) GetUsage() (uint64, error) {
 	j.mu.Unlock()
 
 	if r < 0 {
-		return 0, fmt.Errorf("failed to get journal disk space usage: %s", syscall.Errno(-r).Error())
+		return 0, fmt.Errorf("failed to get journal disk space usage: %w", syscall.Errno(-r))
 	}
 
 	return uint64(out), nil
@@ -1065,7 +1082,7 @@ func (j *Journal) GetUniqueValues(field string) ([]string, error) {
 	r := C.my_sd_journal_query_unique(sd_journal_query_unique, j.cjournal, f)
 
 	if r < 0 {
-		return nil, fmt.Errorf("failed to query journal: %s", syscall.Errno(-r).Error())
+		return nil, fmt.Errorf("failed to query journal: %w", syscall.Errno(-r))
 	}
 
 	// Implements the SD_JOURNAL_FOREACH_UNIQUE macro from sd-journal.h
@@ -1079,13 +1096,13 @@ func (j *Journal) GetUniqueValues(field string) ([]string, error) {
 		}
 
 		if r < 0 {
-			return nil, fmt.Errorf("failed to read message field: %s", syscall.Errno(-r).Error())
+			return nil, fmt.Errorf("failed to read message field: %w", syscall.Errno(-r))
 		}
 
 		msg := C.GoStringN((*C.char)(d), C.int(l))
 		kv := strings.SplitN(msg, "=", 2)
 		if len(kv) < 2 {
-			return nil, fmt.Errorf("failed to parse field")
+			return nil, errors.New("failed to parse field")
 		}
 
 		result = append(result, kv[1])
@@ -1111,10 +1128,41 @@ func (j *Journal) GetCatalog() (string, error) {
 	defer C.free(unsafe.Pointer(c))
 
 	if r < 0 {
-		return "", fmt.Errorf("failed to retrieve catalog entry for current journal entry: %s", syscall.Errno(-r).Error())
+		return "", fmt.Errorf("failed to retrieve catalog entry for current journal entry: %w", syscall.Errno(-r))
 	}
 
 	catalog := C.GoString(c)
 
 	return catalog, nil
+}
+
+// GetBootID get systemd boot id
+func (j *Journal) GetBootID() (string, error) {
+	sd_id128_get_boot, err := getFunction("sd_id128_get_boot")
+	if err != nil {
+		return "", err
+	}
+
+	var boot_id C.sd_id128_t
+	r := C.my_sd_id128_get_boot(sd_id128_get_boot, &boot_id)
+	if r < 0 {
+		return "", fmt.Errorf("failed to get boot id: %w", syscall.Errno(-r))
+	}
+
+	sd_id128_to_string, err := getFunction("sd_id128_to_string")
+	if err != nil {
+		return "", err
+	}
+
+	id128StringMax := C.size_t(C.SD_ID128_STRING_MAX)
+	c := (*C.char)(C.malloc(id128StringMax))
+	defer C.free(unsafe.Pointer(c))
+	C.my_sd_id128_to_string(sd_id128_to_string, boot_id, c)
+
+	bootID := C.GoString(c)
+	if len(bootID) <= 0 {
+		return "", fmt.Errorf("get boot id %s is not valid", bootID)
+	}
+
+	return bootID, nil
 }

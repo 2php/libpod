@@ -1,18 +1,19 @@
+//go:build !remote && (linux || freebsd)
+
 package libpod
 
 import (
 	"context"
+	"errors"
 	"time"
 
-	istorage "github.com/containers/image/v5/storage"
-	"github.com/containers/image/v5/types"
-	"github.com/containers/libpod/libpod/define"
-	"github.com/containers/storage"
-	"github.com/containers/storage/pkg/idtools"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/opentracing/opentracing-go"
-	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	istorage "go.podman.io/image/v5/storage"
+	"go.podman.io/image/v5/types"
+	"go.podman.io/podman/v6/libpod/define"
+	"go.podman.io/storage"
+	"go.podman.io/storage/pkg/idtools"
 )
 
 type storageService struct {
@@ -21,8 +22,8 @@ type storageService struct {
 
 // getStorageService returns a storageService which can create container root
 // filesystems from images
-func getStorageService(store storage.Store) (*storageService, error) {
-	return &storageService{store: store}, nil
+func getStorageService(store storage.Store) *storageService {
+	return &storageService{store: store}
 }
 
 // ContainerInfo wraps a subset of information about a container: the locations
@@ -64,25 +65,17 @@ func (metadata *RuntimeContainerMetadata) SetMountLabel(mountLabel string) {
 	metadata.MountLabel = mountLabel
 }
 
-// CreateContainerStorage creates the storage end of things.  We already have the container spec created
+// CreateContainerStorage creates the storage end of things.  We already have the container spec created.
+// imageID and imageName must both be either empty or non-empty.
 // TO-DO We should be passing in an Image object in the future.
-func (r *storageService) CreateContainerStorage(ctx context.Context, systemContext *types.SystemContext, imageName, imageID, containerName, containerID string, options storage.ContainerOptions) (cinfo ContainerInfo, err error) {
-	span, _ := opentracing.StartSpanFromContext(ctx, "createContainerStorage")
-	span.SetTag("type", "storageService")
-	defer span.Finish()
-
+func (r *storageService) CreateContainerStorage(ctx context.Context, systemContext *types.SystemContext, imageName, imageID, containerName, containerID string, options storage.ContainerOptions) (_ ContainerInfo, retErr error) {
 	var imageConfig *v1.Image
-	if imageName != "" {
-		var ref types.ImageReference
+	if imageID != "" {
 		if containerName == "" {
 			return ContainerInfo{}, define.ErrEmptyID
 		}
 		// Check if we have the specified image.
-		ref, err := istorage.Transport.ParseStoreReference(r.store, imageID)
-		if err != nil {
-			return ContainerInfo{}, err
-		}
-		img, err := istorage.Transport.GetStoreImage(r.store, ref)
+		ref, err := istorage.Transport.NewStoreReference(r.store, nil, imageID)
 		if err != nil {
 			return ContainerInfo{}, err
 		}
@@ -98,12 +91,6 @@ func (r *storageService) CreateContainerStorage(ctx context.Context, systemConte
 		if err != nil {
 			return ContainerInfo{}, err
 		}
-
-		// Update the image name and ID.
-		if imageName == "" && len(img.Names) > 0 {
-			imageName = img.Names[0]
-		}
-		imageID = img.ID
 	}
 
 	// Build metadata to store with the container.
@@ -119,33 +106,31 @@ func (r *storageService) CreateContainerStorage(ctx context.Context, systemConte
 	}
 
 	// Build the container.
-	names := []string{containerName}
-
-	container, err := r.store.CreateContainer(containerID, names, imageID, "", string(mdata), &options)
+	container, err := r.store.CreateContainer(containerID, []string{containerName}, imageID, "", string(mdata), &options)
 	if err != nil {
-		logrus.Debugf("failed to create container %s(%s): %v", metadata.ContainerName, containerID, err)
+		logrus.Debugf("Failed to create container %s(%s): %v", metadata.ContainerName, containerID, err)
 
 		return ContainerInfo{}, err
 	}
-	logrus.Debugf("created container %q", container.ID)
+	logrus.Debugf("Created container %q", container.ID)
 
 	// If anything fails after this point, we need to delete the incomplete
 	// container before returning.
 	defer func() {
-		if err != nil {
-			if err2 := r.store.DeleteContainer(container.ID); err2 != nil {
-				logrus.Infof("%v deleting partially-created container %q", err2, container.ID)
+		if retErr != nil {
+			if err := r.store.DeleteContainer(container.ID); err != nil {
+				logrus.Infof("Error deleting partially-created container %q: %v", container.ID, err)
 
 				return
 			}
-			logrus.Infof("deleted partially-created container %q", container.ID)
+			logrus.Infof("Deleted partially-created container %q", container.ID)
 		}
 	}()
 
 	// Add a name to the container's layer so that it's easier to follow
 	// what's going on if we're just looking at the storage-eye view of things.
 	layerName := metadata.ContainerName + "-layer"
-	names, err = r.store.Names(container.LayerID)
+	names, err := r.store.Names(container.LayerID)
 	if err != nil {
 		return ContainerInfo{}, err
 	}
@@ -160,17 +145,17 @@ func (r *storageService) CreateContainerStorage(ctx context.Context, systemConte
 	if err != nil {
 		return ContainerInfo{}, err
 	}
-	logrus.Debugf("container %q has work directory %q", container.ID, containerDir)
+	logrus.Debugf("Container %q has work directory %q", container.ID, containerDir)
 
 	containerRunDir, err := r.store.ContainerRunDirectory(container.ID)
 	if err != nil {
 		return ContainerInfo{}, err
 	}
-	logrus.Debugf("container %q has run directory %q", container.ID, containerRunDir)
+	logrus.Debugf("Container %q has run directory %q", container.ID, containerRunDir)
 
 	return ContainerInfo{
-		UIDMap:       options.UIDMap,
-		GIDMap:       options.GIDMap,
+		UIDMap:       container.UIDMap,
+		GIDMap:       container.GIDMap,
 		Dir:          containerDir,
 		RunDir:       containerRunDir,
 		Config:       imageConfig,
@@ -189,8 +174,12 @@ func (r *storageService) DeleteContainer(idOrName string) error {
 	}
 	err = r.store.DeleteContainer(container.ID)
 	if err != nil {
-		logrus.Debugf("failed to delete container %q: %v", container.ID, err)
-		return err
+		if errors.Is(err, storage.ErrNotAContainer) || errors.Is(err, storage.ErrContainerUnknown) {
+			logrus.Infof("Storage for container %s already removed", container.ID)
+		} else {
+			logrus.Debugf("Failed to delete container %q: %v", container.ID, err)
+			return err
+		}
 	}
 	return nil
 }
@@ -198,7 +187,7 @@ func (r *storageService) DeleteContainer(idOrName string) error {
 func (r *storageService) SetContainerMetadata(idOrName string, metadata RuntimeContainerMetadata) error {
 	mdata, err := json.Marshal(&metadata)
 	if err != nil {
-		logrus.Debugf("failed to encode metadata for %q: %v", idOrName, err)
+		logrus.Debugf("Failed to encode metadata for %q: %v", idOrName, err)
 		return err
 	}
 	return r.store.SetMetadata(idOrName, string(mdata))
@@ -219,7 +208,7 @@ func (r *storageService) GetContainerMetadata(idOrName string) (RuntimeContainer
 func (r *storageService) MountContainerImage(idOrName string) (string, error) {
 	container, err := r.store.Container(idOrName)
 	if err != nil {
-		if errors.Cause(err) == storage.ErrContainerUnknown {
+		if errors.Is(err, storage.ErrContainerUnknown) {
 			return "", define.ErrNoSuchCtr
 		}
 		return "", err
@@ -230,10 +219,10 @@ func (r *storageService) MountContainerImage(idOrName string) (string, error) {
 	}
 	mountPoint, err := r.store.Mount(container.ID, metadata.MountLabel)
 	if err != nil {
-		logrus.Debugf("failed to mount container %q: %v", container.ID, err)
+		logrus.Debugf("Failed to mount container %q: %v", container.ID, err)
 		return "", err
 	}
-	logrus.Debugf("mounted container %q at %q", container.ID, mountPoint)
+	logrus.Debugf("Mounted container %q at %q", container.ID, mountPoint)
 	return mountPoint, nil
 }
 
@@ -257,10 +246,10 @@ func (r *storageService) UnmountContainerImage(idOrName string, force bool) (boo
 	}
 	mounted, err := r.store.Unmount(container.ID, force)
 	if err != nil {
-		logrus.Debugf("failed to unmount container %q: %v", container.ID, err)
+		logrus.Debugf("Failed to unmount container %q: %v", container.ID, err)
 		return false, err
 	}
-	logrus.Debugf("unmounted container %q", container.ID)
+	logrus.Debugf("Unmounted container %q", container.ID)
 	return mounted, nil
 }
 
@@ -282,7 +271,7 @@ func (r *storageService) MountedContainerImage(idOrName string) (int, error) {
 func (r *storageService) GetMountpoint(id string) (string, error) {
 	container, err := r.store.Container(id)
 	if err != nil {
-		if errors.Cause(err) == storage.ErrContainerUnknown {
+		if errors.Is(err, storage.ErrContainerUnknown) {
 			return "", define.ErrNoSuchCtr
 		}
 		return "", err
@@ -298,7 +287,7 @@ func (r *storageService) GetMountpoint(id string) (string, error) {
 func (r *storageService) GetWorkDir(id string) (string, error) {
 	container, err := r.store.Container(id)
 	if err != nil {
-		if errors.Cause(err) == storage.ErrContainerUnknown {
+		if errors.Is(err, storage.ErrContainerUnknown) {
 			return "", define.ErrNoSuchCtr
 		}
 		return "", err
@@ -309,7 +298,7 @@ func (r *storageService) GetWorkDir(id string) (string, error) {
 func (r *storageService) GetRunDir(id string) (string, error) {
 	container, err := r.store.Container(id)
 	if err != nil {
-		if errors.Cause(err) == storage.ErrContainerUnknown {
+		if errors.Is(err, storage.ErrContainerUnknown) {
 			return "", define.ErrNoSuchCtr
 		}
 		return "", err

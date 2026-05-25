@@ -1,39 +1,38 @@
-// +build ABISupport
+//go:build !remote && (linux || freebsd)
 
 package terminal
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 
-	lsignal "github.com/containers/libpod/pkg/signal"
-	"github.com/docker/docker/pkg/term"
-	"github.com/pkg/errors"
+	"github.com/moby/term"
 	"github.com/sirupsen/logrus"
-	"k8s.io/client-go/tools/remotecommand"
+	"go.podman.io/common/pkg/resize"
+	lsignal "go.podman.io/podman/v6/pkg/signal"
 )
 
 // RawTtyFormatter ...
-type RawTtyFormatter struct {
-}
+type RawTtyFormatter struct{}
 
 // getResize returns a TerminalSize command matching stdin's current
 // size on success, and nil on errors.
-func getResize() *remotecommand.TerminalSize {
+func getResize() *resize.TerminalSize {
 	winsize, err := term.GetWinsize(os.Stdin.Fd())
 	if err != nil {
 		logrus.Warnf("Could not get terminal size %v", err)
 		return nil
 	}
-	return &remotecommand.TerminalSize{
+	return &resize.TerminalSize{
 		Width:  winsize.Width,
 		Height: winsize.Height,
 	}
 }
 
 // Helper for prepareAttach - set up a goroutine to generate terminal resize events
-func resizeTty(ctx context.Context, resize chan remotecommand.TerminalSize) {
+func resizeTty(ctx context.Context, resize chan resize.TerminalSize) {
 	sigchan := make(chan os.Signal, 1)
 	signal.Notify(sigchan, lsignal.SIGWINCH)
 	go func() {
@@ -80,7 +79,7 @@ func (f *RawTtyFormatter) Format(entry *logrus.Entry) ([]byte, error) {
 	return bytes, err
 }
 
-func handleTerminalAttach(ctx context.Context, resize chan remotecommand.TerminalSize) (context.CancelFunc, *term.State, error) {
+func handleTerminalAttach(ctx context.Context, resize chan resize.TerminalSize) (context.CancelFunc, *term.State, error) {
 	logrus.Debugf("Handling terminal attach")
 
 	subCtx, cancel := context.WithCancel(ctx)
@@ -91,7 +90,7 @@ func handleTerminalAttach(ctx context.Context, resize chan remotecommand.Termina
 	if err != nil {
 		// allow caller to not have to do any cleaning up if we error here
 		cancel()
-		return nil, nil, errors.Wrapf(err, "unable to save terminal state")
+		return nil, nil, fmt.Errorf("unable to save terminal state: %w", err)
 	}
 
 	logrus.SetFormatter(&RawTtyFormatter{})

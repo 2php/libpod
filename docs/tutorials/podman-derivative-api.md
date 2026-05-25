@@ -1,8 +1,22 @@
-![PODMAN logo](../../logo/podman-logo-source.svg)
+![PODMAN logo](https://raw.githubusercontent.com/containers/common/main/logos/podman-logo-full-vert.png)
 
 # How to use libpod for custom/derivative projects
 
 libpod today is a Golang library and a CLI.  The choice of interface you make has advantages and disadvantages.
+
+Using the REST API
+---
+
+Advantages:
+
+ - Stable, versioned API
+ - Language-agnostic
+ - [Well-documented](http://docs.podman.io/en/latest/_static/api.html) API
+
+Disadvantages:
+
+ - Error handling is less verbose than Golang API
+ - May be slower
 
 Running as a subprocess
 ---
@@ -32,15 +46,10 @@ Disadvantages:
  - Binary size
  - Potential skew between multiple libpod versions operating on the same storage can cause problems
 
-Varlink
----
-
-Some code exists for this; splits the difference.  Future uncertain.
-
 Making the choice
 ---
 
 A good question to ask first is: Do you want users to be able to use `podman` to manipulate the containers created by your project?
-If so, that makes it more likely that you want to run `podman` as a subprocess.  If you want a separate image store and a fundamentally
+If so, that makes it more likely that you want to run `podman` as a subprocess or using the HTTP API.  If you want a separate image store and a fundamentally
 different experience; if what you're doing with containers is quite different from those created by the `podman` CLI,
 that may drive you towards vendoring.

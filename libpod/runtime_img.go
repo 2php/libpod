@@ -1,291 +1,129 @@
+//go:build !remote && (linux || freebsd)
+
 package libpod
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
-	"io/ioutil"
-	"net/http"
-	"net/url"
-	"os"
 
-	"github.com/containers/buildah/imagebuildah"
-	"github.com/containers/image/v5/docker/reference"
-	"github.com/containers/libpod/libpod/define"
-	"github.com/containers/libpod/libpod/image"
-	"github.com/containers/libpod/pkg/util"
-	"github.com/containers/storage"
-	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
-
-	"github.com/containers/image/v5/directory"
-	dockerarchive "github.com/containers/image/v5/docker/archive"
-	ociarchive "github.com/containers/image/v5/oci/archive"
-	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+	buildahDefine "go.podman.io/buildah/define"
+	"go.podman.io/buildah/imagebuildah"
+	"go.podman.io/common/libimage"
+	"go.podman.io/image/v5/docker/reference"
+	"go.podman.io/podman/v6/libpod/define"
+	"go.podman.io/podman/v6/libpod/events"
 )
 
 // Runtime API
 
-// RemoveImage deletes an image from local storage
-// Images being used by running containers can only be removed if force=true
-func (r *Runtime) RemoveImage(ctx context.Context, img *image.Image, force bool) (*image.ImageDeleteResponse, error) {
-	response := image.ImageDeleteResponse{}
-	r.lock.Lock()
-	defer r.lock.Unlock()
-
-	if !r.valid {
-		return nil, define.ErrRuntimeStopped
-	}
-
-	// Get all containers, filter to only those using the image, and remove those containers
-	ctrs, err := r.state.AllContainers()
-	if err != nil {
-		return nil, err
-	}
-	imageCtrs := []*Container{}
-	for _, ctr := range ctrs {
-		if ctr.config.RootfsImageID == img.ID() {
-			imageCtrs = append(imageCtrs, ctr)
+// RemoveContainersForImageCallback returns a callback that can be used in
+// `libimage`.  When forcefully removing images, containers using the image
+// should be removed as well unless the request comes from the Docker compat API.
+// The callback allows for more graceful removal as we can use the libpod-internal
+// removal logic.
+func (r *Runtime) RemoveContainersForImageCallback(ctx context.Context, force bool) libimage.RemoveContainerFunc {
+	return func(imageID string) error {
+		if !r.valid {
+			return define.ErrRuntimeStopped
 		}
-	}
-	if len(imageCtrs) > 0 && len(img.Names()) <= 1 {
-		if force {
-			for _, ctr := range imageCtrs {
-				if err := r.removeContainer(ctx, ctr, true, false, false); err != nil {
-					return nil, errors.Wrapf(err, "error removing image %s: container %s using image could not be removed", img.ID(), ctr.ID())
+		ctrs, err := r.state.AllContainers(false)
+		if err != nil {
+			return err
+		}
+		for _, ctr := range ctrs {
+			if ctr.config.RootfsImageID != imageID {
+				continue
+			}
+			var timeout *uint
+			if ctr.config.IsInfra {
+				pod, err := r.state.Pod(ctr.config.Pod)
+				if err != nil {
+					return fmt.Errorf("container %s is in pod %s, but pod cannot be retrieved: %w", ctr.ID(), ctr.config.Pod, err)
+				}
+				if _, err := r.removePod(ctx, pod, true, force, timeout); err != nil {
+					return fmt.Errorf("removing image %s: container %s using image could not be removed: %w", imageID, ctr.ID(), err)
+				}
+			} else {
+				opts := ctrRmOpts{
+					Force:   force,
+					Timeout: timeout,
+				}
+				if _, _, err := r.removeContainer(ctx, ctr, opts); err != nil {
+					return fmt.Errorf("removing image %s: container %s using image could not be removed: %w", imageID, ctr.ID(), err)
 				}
 			}
-		} else {
-			return nil, fmt.Errorf("could not remove image %s as it is being used by %d containers", img.ID(), len(imageCtrs))
 		}
-	}
 
-	hasChildren, err := img.IsParent(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	if (len(img.Names()) > 1 && !img.InputIsID()) || hasChildren {
-		// If the image has multiple reponames, we do not technically delete
-		// the image. we figure out which repotag the user is trying to refer
-		// to and untag it.
-		repoName, err := img.MatchRepoTag(img.InputName)
-		if hasChildren && errors.Cause(err) == image.ErrRepoTagNotFound {
-			return nil, errors.Errorf("unable to delete %q (cannot be forced) - image has dependent child images", img.ID())
-		}
+		// Need to handle volumes with the image driver
+		vols, err := r.state.AllVolumes()
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if err := img.UntagImage(repoName); err != nil {
-			return nil, err
+		for _, vol := range vols {
+			if vol.config.Driver != define.VolumeDriverImage || vol.config.StorageImageID != imageID {
+				continue
+			}
+			// Do a force removal of the volume, and all containers
+			// using it.
+			if err := r.RemoveVolume(ctx, vol, true, nil); err != nil {
+				return fmt.Errorf("removing image %s: volume %s backed by image could not be removed: %w", imageID, vol.Name(), err)
+			}
 		}
-		response.Untagged = append(response.Untagged, repoName)
-		return &response, nil
-	} else if len(img.Names()) > 1 && img.InputIsID() && !force {
-		// If the user requests to delete an image by ID and the image has multiple
-		// reponames and no force is applied, we error out.
-		return nil, fmt.Errorf("unable to delete %s (must force) - image is referred to in multiple tags", img.ID())
+
+		// Note that `libimage` will take care of removing any leftover
+		// containers from the storage.
+		return nil
 	}
-	err = img.Remove(ctx, force)
-	if err != nil && errors.Cause(err) == storage.ErrImageUsedByContainer {
-		if errStorage := r.rmStorageContainers(force, img); errStorage == nil {
-			// Containers associated with the image should be deleted now,
-			// let's try removing the image again.
-			err = img.Remove(ctx, force)
-		} else {
-			err = errStorage
-		}
-	}
-	response.Untagged = append(response.Untagged, img.Names()...)
-	response.Deleted = img.ID()
-	return &response, err
 }
 
-// Remove containers that are in storage rather than Podman.
-func (r *Runtime) rmStorageContainers(force bool, image *image.Image) error {
-	ctrIDs, err := storageContainers(image.ID(), r.store)
-	if err != nil {
-		return errors.Wrapf(err, "error getting containers for image %q", image.ID())
-	}
-
-	if len(ctrIDs) > 0 && !force {
-		return storage.ErrImageUsedByContainer
-	}
-
-	if len(ctrIDs) > 0 && force {
-		if err = removeStorageContainers(ctrIDs, r.store); err != nil {
-			return errors.Wrapf(err, "error removing containers %v for image %q", ctrIDs, image.ID())
+// IsExternalContainerCallback returns a callback that be used in `libimage` to
+// figure out whether a given container is an external one.  A container is
+// considered external if it is not present in libpod's database.
+func (r *Runtime) IsExternalContainerCallback(_ context.Context) libimage.IsExternalContainerFunc {
+	// NOTE: pruning external containers is subject to race conditions
+	// (e.g., when a container gets removed). To address this and similar
+	// races, pruning had to happen inside c/storage.  Containers has to be
+	// labeled with "podman/libpod" along with callbacks similar to
+	// libimage.
+	return func(idOrName string) (bool, error) {
+		_, err := r.LookupContainer(idOrName)
+		if err == nil {
+			return false, nil
 		}
+		if errors.Is(err, define.ErrNoSuchCtr) {
+			return true, nil
+		}
+		isVol, err := r.state.ContainerIDIsVolume(idOrName)
+		if err == nil && !isVol {
+			return true, nil
+		}
+		return false, nil
 	}
-	return nil
 }
 
-// Returns a list of storage containers associated with the given ImageReference
-func storageContainers(imageID string, store storage.Store) ([]string, error) {
-	ctrIDs := []string{}
-	containers, err := store.Containers()
-	if err != nil {
-		return nil, err
+// newImageBuildCompleteEvent creates a new event based on completion of a built image
+func (r *Runtime) newImageBuildCompleteEvent(idOrName string) {
+	e := events.NewEvent(events.Build)
+	e.Type = events.Image
+	e.Name = idOrName
+	if err := r.eventer.Write(e); err != nil {
+		logrus.Errorf("Unable to write build event: %q", err)
 	}
-	for _, ctr := range containers {
-		if ctr.ImageID == imageID {
-			ctrIDs = append(ctrIDs, ctr.ID)
-		}
-	}
-	return ctrIDs, nil
-}
-
-// Removes the containers passed in the array.
-func removeStorageContainers(ctrIDs []string, store storage.Store) error {
-	for _, ctrID := range ctrIDs {
-		if err := store.DeleteContainer(ctrID); err != nil {
-			return errors.Wrapf(err, "could not remove container %q", ctrID)
-		}
-	}
-	return nil
 }
 
 // Build adds the runtime to the imagebuildah call
-func (r *Runtime) Build(ctx context.Context, options imagebuildah.BuildOptions, dockerfiles ...string) (string, reference.Canonical, error) {
+func (r *Runtime) Build(ctx context.Context, options buildahDefine.BuildOptions, dockerfiles ...string) (string, reference.Canonical, error) {
+	if options.Runtime == "" {
+		options.Runtime = r.GetOCIRuntimePath()
+	}
+	options.NoPivotRoot = r.config.Engine.NoPivotRoot
+
+	// share the network interface between podman and buildah
+	options.NetworkInterface = r.network
 	id, ref, err := imagebuildah.BuildDockerfiles(ctx, r.store, options, dockerfiles...)
+	// Write event for build completion
+	r.newImageBuildCompleteEvent(id)
 	return id, ref, err
-}
-
-// Import is called as an intermediary to the image library Import
-func (r *Runtime) Import(ctx context.Context, source string, reference string, changes []string, history string, quiet bool) (string, error) {
-	var (
-		writer io.Writer
-		err    error
-	)
-
-	ic := v1.ImageConfig{}
-	if len(changes) > 0 {
-		config, err := util.GetImageConfig(changes)
-		if err != nil {
-			return "", errors.Wrapf(err, "error adding config changes to image %q", source)
-		}
-		ic = config.ImageConfig
-	}
-
-	hist := []v1.History{
-		{Comment: history},
-	}
-
-	config := v1.Image{
-		Config:  ic,
-		History: hist,
-	}
-
-	writer = nil
-	if !quiet {
-		writer = os.Stderr
-	}
-
-	// if source is a url, download it and save to a temp file
-	u, err := url.ParseRequestURI(source)
-	if err == nil && u.Scheme != "" {
-		file, err := downloadFromURL(source)
-		if err != nil {
-			return "", err
-		}
-		defer os.Remove(file)
-		source = file
-	}
-	// if it's stdin, buffer it, too
-	if source == "-" {
-		file, err := DownloadFromFile(os.Stdin)
-		if err != nil {
-			return "", err
-		}
-		defer os.Remove(file)
-		source = file
-	}
-
-	newImage, err := r.imageRuntime.Import(ctx, source, reference, writer, image.SigningOptions{}, config)
-	if err != nil {
-		return "", err
-	}
-	return newImage.ID(), nil
-}
-
-// donwloadFromURL downloads an image in the format "https:/example.com/myimage.tar"
-// and temporarily saves in it $TMPDIR/importxyz, which is deleted after the image is imported
-func downloadFromURL(source string) (string, error) {
-	fmt.Printf("Downloading from %q\n", source)
-
-	outFile, err := ioutil.TempFile(util.Tmpdir(), "import")
-	if err != nil {
-		return "", errors.Wrap(err, "error creating file")
-	}
-	defer outFile.Close()
-
-	response, err := http.Get(source)
-	if err != nil {
-		return "", errors.Wrapf(err, "error downloading %q", source)
-	}
-	defer response.Body.Close()
-
-	_, err = io.Copy(outFile, response.Body)
-	if err != nil {
-		return "", errors.Wrapf(err, "error saving %s to %s", source, outFile.Name())
-	}
-
-	return outFile.Name(), nil
-}
-
-// DownloadFromFile reads all of the content from the reader and temporarily
-// saves in it $TMPDIR/importxyz, which is deleted after the image is imported
-func DownloadFromFile(reader *os.File) (string, error) {
-	outFile, err := ioutil.TempFile(util.Tmpdir(), "import")
-	if err != nil {
-		return "", errors.Wrap(err, "error creating file")
-	}
-	defer outFile.Close()
-
-	logrus.Debugf("saving %s to %s", reader.Name(), outFile.Name())
-
-	_, err = io.Copy(outFile, reader)
-	if err != nil {
-		return "", errors.Wrapf(err, "error saving %s to %s", reader.Name(), outFile.Name())
-	}
-
-	return outFile.Name(), nil
-}
-
-// LoadImage loads a container image into local storage
-func (r *Runtime) LoadImage(ctx context.Context, name, inputFile string, writer io.Writer, signaturePolicy string) (string, error) {
-	var newImages []*image.Image
-	src, err := dockerarchive.ParseReference(inputFile) // FIXME? We should add dockerarchive.NewReference()
-	if err == nil {
-		newImages, err = r.ImageRuntime().LoadFromArchiveReference(ctx, src, signaturePolicy, writer)
-	}
-	if err != nil {
-		// generate full src name with specified image:tag
-		src, err := ociarchive.NewReference(inputFile, name) // imageName may be ""
-		if err == nil {
-			newImages, err = r.ImageRuntime().LoadFromArchiveReference(ctx, src, signaturePolicy, writer)
-		}
-		if err != nil {
-			src, err := directory.NewReference(inputFile)
-			if err == nil {
-				newImages, err = r.ImageRuntime().LoadFromArchiveReference(ctx, src, signaturePolicy, writer)
-			}
-			if err != nil {
-				return "", errors.Wrapf(err, "error pulling %q", name)
-			}
-		}
-	}
-	return getImageNames(newImages), nil
-}
-
-func getImageNames(images []*image.Image) string {
-	var names string
-	for i := range images {
-		if i == 0 {
-			names = images[i].InputName
-		} else {
-			names += ", " + images[i].InputName
-		}
-	}
-	return names
 }

@@ -1,11 +1,9 @@
 package utils_test
 
 import (
-	"os"
-
-	. "github.com/containers/libpod/test/utils"
-	. "github.com/onsi/ginkgo"
+	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	. "go.podman.io/podman/v6/test/utils"
 )
 
 var _ = Describe("PodmanTest test", func() {
@@ -17,16 +15,6 @@ var _ = Describe("PodmanTest test", func() {
 
 	AfterEach(func() {
 		FakeOutputs = make(map[string][]string)
-	})
-
-	It("Test PodmanAsUserBase", func() {
-		FakeOutputs["check"] = []string{"check"}
-		os.Setenv("HOOK_OPTION", "hook_option")
-		env := os.Environ()
-		session := podmanTest.PodmanAsUserBase([]string{"check"}, 1000, 1000, "", env, true, false)
-		os.Unsetenv("HOOK_OPTION")
-		session.WaitWithDefaultTimeout()
-		Expect(session.Command.Process).ShouldNot(BeNil())
 	})
 
 	It("Test NumberOfContainersRunning", func() {
@@ -70,5 +58,4 @@ var _ = Describe("PodmanTest test", func() {
 		FakeOutputs["logs testimage"] = []string{"I am ready"}
 		Expect(WaitContainerReady(podmanTest, "testimage", "", 2, 1)).To(BeTrue())
 	})
-
 })

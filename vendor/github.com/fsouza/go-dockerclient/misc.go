@@ -10,8 +10,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-
-	"github.com/docker/docker/api/types/swarm"
 )
 
 // Version returns version information about the docker server.
@@ -38,7 +36,6 @@ func (c *Client) VersionWithContext(ctx context.Context) (*Env, error) {
 // DockerInfo contains information about the Docker server
 //
 // See https://goo.gl/bHUoz9 for more details.
-//nolint:golint
 type DockerInfo struct {
 	ID                 string
 	Containers         int
@@ -79,21 +76,24 @@ type DockerInfo struct {
 	Isolation          string
 	InitBinary         string
 	DefaultRuntime     string
-	Swarm              swarm.Info
+	Swarm              SwarmInfo
 	LiveRestoreEnabled bool
 	MemoryLimit        bool
 	SwapLimit          bool
-	KernelMemory       bool
-	CPUCfsPeriod       bool `json:"CpuCfsPeriod"`
-	CPUCfsQuota        bool `json:"CpuCfsQuota"`
-	CPUShares          bool
-	CPUSet             bool
-	IPv4Forwarding     bool
-	BridgeNfIptables   bool
-	BridgeNfIP6tables  bool `json:"BridgeNfIp6tables"`
-	Debug              bool
-	OomKillDisable     bool
-	ExperimentalBuild  bool
+	// Deprecated: KernelMemory is deprecated as of API 1.42 and removed in API 1.52.
+	KernelMemory      bool
+	CPUCfsPeriod      bool `json:"CpuCfsPeriod"`
+	CPUCfsQuota       bool `json:"CpuCfsQuota"`
+	CPUShares         bool
+	CPUSet            bool
+	IPv4Forwarding    bool
+	BridgeNfIptables  bool
+	BridgeNfIP6tables bool `json:"BridgeNfIp6tables"`
+	Debug             bool
+	OomKillDisable    bool
+	ExperimentalBuild bool
+	CDISpecDirs       []string        `json:"CDISpecDirs,omitempty"`
+	Containerd        *ContainerdInfo `json:"Containerd,omitempty"`
 }
 
 // Runtime describes an OCI runtime
@@ -102,6 +102,22 @@ type DockerInfo struct {
 type Runtime struct {
 	Path string
 	Args []string `json:"runtimeArgs"`
+}
+
+// ContainerdInfo contains information about the containerd instance.
+type ContainerdInfo struct {
+	Address    string `json:"Address,omitempty"`
+	Namespaces struct {
+		Containers string `json:"Containers,omitempty"`
+		Plugins    string `json:"Plugins,omitempty"`
+	} `json:"Namespaces"`
+}
+
+// SwarmInfo contains basic swarm information from docker info.
+// Deprecated: Docker Swarm is deprecated.
+type SwarmInfo struct {
+	NodeID   string
+	NodeAddr string
 }
 
 // PluginsInfo is a struct with the plugins registered with the docker daemon
@@ -132,13 +148,11 @@ type ServiceConfig struct {
 type NetIPNet net.IPNet
 
 // MarshalJSON returns the JSON representation of the IPNet.
-//
 func (ipnet *NetIPNet) MarshalJSON() ([]byte, error) {
 	return json.Marshal((*net.IPNet)(ipnet).String())
 }
 
 // UnmarshalJSON sets the IPNet from a byte array of JSON.
-//
 func (ipnet *NetIPNet) UnmarshalJSON(b []byte) (err error) {
 	var ipnetStr string
 	if err = json.Unmarshal(b, &ipnetStr); err == nil {
@@ -147,7 +161,7 @@ func (ipnet *NetIPNet) UnmarshalJSON(b []byte) (err error) {
 			*ipnet = NetIPNet(*cidr)
 		}
 	}
-	return
+	return err
 }
 
 // IndexInfo contains information about a registry.
@@ -182,9 +196,9 @@ func (c *Client) Info() (*DockerInfo, error) {
 //
 // Some examples:
 //
-//     localhost.localdomain:5000/samalba/hipache:latest -> localhost.localdomain:5000/samalba/hipache, latest
-//     localhost.localdomain:5000/samalba/hipache -> localhost.localdomain:5000/samalba/hipache, ""
-//     busybox:latest@sha256:4a731fb46adc5cefe3ae374a8b6020fc1b6ad667a279647766e9a3cd89f6fa92 -> busybox, latest
+//	localhost.localdomain:5000/samalba/hipache:latest -> localhost.localdomain:5000/samalba/hipache, latest
+//	localhost.localdomain:5000/samalba/hipache -> localhost.localdomain:5000/samalba/hipache, ""
+//	busybox:latest@sha256:4a731fb46adc5cefe3ae374a8b6020fc1b6ad667a279647766e9a3cd89f6fa92 -> busybox, latest
 func ParseRepositoryTag(repoTag string) (repository string, tag string) {
 	parts := strings.SplitN(repoTag, "@", 2)
 	repoTag = parts[0]

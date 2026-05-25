@@ -1,24 +1,25 @@
+//go:build !remote && (linux || freebsd)
+
 package server
 
 import (
 	"net/http"
 
-	"github.com/containers/libpod/pkg/api/handlers/compat"
 	"github.com/gorilla/mux"
+	"go.podman.io/podman/v6/pkg/api/handlers/compat"
 )
 
 func (s *APIServer) registerPingHandlers(r *mux.Router) error {
-
-	r.Handle("/_ping", s.APIHandler(compat.Ping)).Methods(http.MethodGet)
-	r.Handle("/_ping", s.APIHandler(compat.Ping)).Methods(http.MethodHead)
-
-	// swagger:operation GET /libpod/_ping libpod libpodPingGet
+	r.Handle("/_ping", s.APIHandler(compat.Ping)).Methods(http.MethodGet, http.MethodHead)
+	r.Handle(VersionedPath("/_ping"), s.APIHandler(compat.Ping)).Methods(http.MethodGet, http.MethodHead)
+	// swagger:operation GET /libpod/_ping libpod SystemPing
 	// ---
 	//   summary: Ping service
 	//   description: |
 	//     Return protocol information in response headers.
 	//     `HEAD /libpod/_ping` is also supported.
 	//     `/_ping` is available for compatibility with other engines.
+	//     The '_ping' endpoints are not versioned.
 	//   tags:
 	//   - system (compat)
 	//   - system
@@ -53,15 +54,15 @@ func (s *APIServer) registerPingHandlers(r *mux.Router) error {
 	//             Max Podman API Version the server supports.
 	//             Available if service is backed by Podman, therefore may be used to
 	//             determine if talking to Podman engine or another engine
-	//         Libpod-Buildha-Version:
+	//         Libpod-Buildah-Version:
 	//           type: string
 	//           description: |
 	//             Default version of libpod image builder.
 	//               Available if service is backed by Podman, therefore may be used to
 	//               determine if talking to Podman engine or another engine
 	//     500:
-	//       $ref: "#/responses/InternalError"
-	r.Handle("/libpod/_ping", s.APIHandler(compat.Ping)).Methods(http.MethodGet)
-	r.Handle("/libpod/_ping", s.APIHandler(compat.Ping)).Methods(http.MethodHead)
+	//       $ref: "#/responses/internalError"
+	r.Handle("/libpod/_ping", s.APIHandler(compat.Ping)).Methods(http.MethodGet, http.MethodHead)
+	r.Handle(VersionedPath("/libpod/_ping"), s.APIHandler(compat.Ping)).Methods(http.MethodGet, http.MethodHead)
 	return nil
 }

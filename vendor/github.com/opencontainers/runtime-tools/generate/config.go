@@ -66,6 +66,13 @@ func (g *Generator) initConfigLinuxIntelRdt() {
 	}
 }
 
+func (g *Generator) initConfigLinuxTimeOffsets() {
+	g.initConfigLinux()
+	if g.Config.Linux.TimeOffsets == nil {
+		g.Config.Linux.TimeOffsets = map[string]rspec.LinuxTimeOffset{}
+	}
+}
+
 func (g *Generator) initConfigLinuxSysctl() {
 	g.initConfigLinux()
 	if g.Config.Linux.Sysctl == nil {
@@ -120,6 +127,13 @@ func (g *Generator) initConfigLinuxResourcesPids() {
 	g.initConfigLinuxResources()
 	if g.Config.Linux.Resources.Pids == nil {
 		g.Config.Linux.Resources.Pids = &rspec.LinuxPids{}
+	}
+}
+
+func (g *Generator) initConfigLinuxResourcesUnified() {
+	g.initConfigLinuxResources()
+	if g.Config.Linux.Resources.Unified == nil {
+		g.Config.Linux.Resources.Unified = map[string]string{}
 	}
 }
 
@@ -183,26 +197,5 @@ func (g *Generator) initConfigVM() {
 	g.initConfig()
 	if g.Config.VM == nil {
 		g.Config.VM = &rspec.VM{}
-	}
-}
-
-func (g *Generator) initConfigVMHypervisor() {
-	g.initConfigVM()
-	if &g.Config.VM.Hypervisor == nil {
-		g.Config.VM.Hypervisor = rspec.VMHypervisor{}
-	}
-}
-
-func (g *Generator) initConfigVMKernel() {
-	g.initConfigVM()
-	if &g.Config.VM.Kernel == nil {
-		g.Config.VM.Kernel = rspec.VMKernel{}
-	}
-}
-
-func (g *Generator) initConfigVMImage() {
-	g.initConfigVM()
-	if &g.Config.VM.Image == nil {
-		g.Config.VM.Image = rspec.VMImage{}
 	}
 }
